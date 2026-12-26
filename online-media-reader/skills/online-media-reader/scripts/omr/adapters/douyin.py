@@ -12,7 +12,14 @@ from urllib.parse import urlparse, parse_qs
 from urllib.request import HTTPCookieProcessor, build_opener
 
 from .. import browser_session
-from ..model import ContentManifest, MediaSources, OMRError, SubtitleProbe, SubtitleTrack
+from ..model import (
+    AccessRestrictedError,
+    ContentManifest,
+    MediaSources,
+    OMRError,
+    SubtitleProbe,
+    SubtitleTrack,
+)
 from ..platform_http import (
     UA,
     fail_closed,
@@ -63,9 +70,13 @@ def normalize_url(url, budget=None):
     return vid, f"https://www.douyin.com/{kind}/{vid}"
 
 
+def _check_page(html):
+    fail_closed(_FAIL_MARKERS, html, "抖音")
+
+
 def parse_router_data(html):
     """从详情页 HTML 提取 _ROUTER_DATA；受限内容失败关闭。"""
-    fail_closed(_FAIL_MARKERS, html, "抖音")
+    _check_page(html)
     return parse_embedded_json(html, _ROUTER_PATTERN, "抖音页面")
 
 
@@ -84,6 +95,7 @@ def fetch(url, workdir, probe_only=False):
         vid, canonical = normalize_url(url, budget=budget)
     except ProbeDeadlineExceeded as exc:
         return _probe_inaccessible(url, url, "unknown", str(exc), budget)
+    is_note = urlparse(canonical).path == f"/note/{vid}"
     cookie_file = None
     try:
         timeout = budget.remaining()
@@ -91,9 +103,9 @@ def fetch(url, workdir, probe_only=False):
     except ProbeDeadlineExceeded as exc:
         return _probe_inaccessible(url, canonical, vid, str(exc), budget)
 
-    if item is None:
-        # 详情页对无 Cookie 客户端返回 SPA 空壳；匿名会话 Cookie 会被
-        # 302 到 m.douyin.com 分享页，该页 SSR 完整数据
+    if item is None or (is_note and not _has_gallery_evidence(item)):
+        # 直连可能只返回空壳或不足以判定图文入口的条目。
+        # 匿名会话 Cookie 会被 302 到 m.douyin.com 分享页以取得 SSR 数据。
         try:
             browser_timeout = budget.remaining()
             cookie_file = browser_session.anonymous_cookie_jar(
@@ -101,19 +113,12 @@ def fetch(url, workdir, probe_only=False):
                 workdir,
                 timeout_ms=max(1, int(browser_timeout * 1000)),
             )
-        except ProbeDeadlineExceeded as exc:
-            return _probe_inaccessible(url, canonical, vid, str(exc), budget)
-        except (OMRError, OSError, TimeoutError) as exc:
-            return _probe_inaccessible(url, canonical, vid, str(exc), budget)
-        opener = cookie_opener(cookie_file)
-        try:
+            opener = cookie_opener(cookie_file)
             timeout = budget.remaining()
-            html = open_text(opener, request(canonical), timeout)
-        except ProbeDeadlineExceeded as exc:
-            return _probe_inaccessible(
-                url, canonical, vid, str(exc), budget, cookie_file
-            )
-        except (OSError, TimeoutError) as exc:
+            html = open_text(opener, request(canonical), timeout, check_error=_check_page)
+        except AccessRestrictedError:
+            raise
+        except (ProbeDeadlineExceeded, OMRError, OSError) as exc:
             return _probe_inaccessible(
                 url, canonical, vid, str(exc), budget, cookie_file
             )
@@ -129,15 +134,17 @@ def fetch(url, workdir, probe_only=False):
             cookie_file,
         )
 
+    if _has_gallery_evidence(item):
+        return _gallery_manifest(url, canonical, item, cookie_file)
+    if is_note:
+        # 现有真实页面证据不足以用 video 字段或枚举值确认 /note/ 实际指向视频。
+        return _probe_inaccessible(
+            url, canonical, vid, "匹配条目缺少足以判定内容类型的信息，无法判定。",
+            budget, cookie_file,
+        )
+
     desc = (item.get("desc") or "").strip().splitlines()
     summary = item.get("ai_global_summary") or item.get("video_text") or ""
-    if item.get("images"):
-        return _gallery_manifest(url, canonical, item, cookie_file)
-    if item.get("aweme_type") == 2:
-        # 已知图文但未返回任何图片：明确失败，不静默转入视频路径。
-        raise OMRError(
-            "抖音图文条目未返回任何图片，无法按图文处理。", exit_code=4
-        )
     duration_ms = (item.get("video") or {}).get("duration")
     duration = duration_ms / 1000 if duration_ms is not None else None
     tracks, subtitle_probe = _load_caption_tracks(
@@ -150,6 +157,7 @@ def fetch(url, workdir, probe_only=False):
         canonical_url=canonical,
         content_type="video",
         title=desc[0] if desc else f"抖音视频 {vid}",
+        title_is_placeholder=not desc,
         author=(item.get("author") or {}).get("nickname", ""),
         published_at=datetime.date.fromtimestamp(item["create_time"]).isoformat()
         if item.get("create_time") else "",
@@ -162,6 +170,10 @@ def fetch(url, workdir, probe_only=False):
     )
 
 
+def _has_gallery_evidence(item):
+    return bool(item.get("images")) or item.get("aweme_type") == 2
+
+
 def _gallery_manifest(url, canonical, item, cookie_file):
     """把真实图文条目映射为 image_gallery 清单；缺地址等失败关闭。
 
@@ -170,14 +182,24 @@ def _gallery_manifest(url, canonical, item, cookie_file):
     """
     from ..model import ImageItem
 
+    images = item.get("images")
+    if not isinstance(images, list) or not images:
+        raise OMRError("抖音图文条目缺少有效图集。", exit_code=4)
+
     image_items = []
-    for i, img in enumerate(item.get("images") or [], start=1):
-        urls = img.get("url_list") or img.get("download_url_list") or []
-        if not urls:
+    for i, img in enumerate(images, start=1):
+        img = img if isinstance(img, dict) else {}
+        candidates = (img.get("url_list"), img.get("download_url_list"))
+        address = next(
+            (candidate for urls in candidates if isinstance(urls, list)
+             for candidate in urls if isinstance(candidate, str) and candidate.strip()),
+            None,
+        )
+        if address is None:
             raise OMRError(
                 f"抖音图文第 {i} 张图片缺少可用下载地址。", exit_code=4
             )
-        image_items.append(ImageItem(index=i, url=urls[0]))
+        image_items.append(ImageItem(index=i, url=address))
     desc = (item.get("desc") or "").strip().splitlines()
     return ContentManifest(
         platform="douyin",
@@ -185,6 +207,7 @@ def _gallery_manifest(url, canonical, item, cookie_file):
         canonical_url=canonical,
         content_type="image_gallery",
         title=desc[0] if desc else f"抖音图文 {item.get('aweme_id', '')}",
+        title_is_placeholder=not desc,
         author=(item.get("author") or {}).get("nickname", ""),
         published_at=datetime.date.fromtimestamp(item["create_time"]).isoformat()
         if item.get("create_time") else "",
@@ -195,14 +218,14 @@ def _gallery_manifest(url, canonical, item, cookie_file):
 
 def _direct_html(canonical, timeout=30):
     try:
-        return open_text(make_opener(), request(canonical), timeout)
+        return open_text(make_opener(), request(canonical), timeout, check_error=_check_page)
     except OSError:
         return ""
 
 
 def _extract_item(html, expected_video_id=None):
     """从页面提取视频条目；空壳、无数据或解析失败返回 None，受限标记抛错。"""
-    fail_closed(_FAIL_MARKERS, html, "抖音")
+    _check_page(html)
     m = re.search(_ROUTER_PATTERN, html, re.S)
     if not m:
         return None
@@ -216,6 +239,8 @@ def _extract_item(html, expected_video_id=None):
     for value in (data.get("loaderData") or {}).values():
         items = ((value or {}).get("videoInfoRes") or {}).get("item_list") or []
         for item in items:
+            if not isinstance(item, dict):
+                continue
             if expected_video_id is None:
                 return item
             item_id = item.get("aweme_id") or item.get("awemeId")
@@ -288,12 +313,16 @@ def _load_caption_tracks(item, duration, cookie_file=None, budget=None):
 def _probe_inaccessible(
     original_url, canonical, vid, reason, budget, cookie_file=None
 ):
+    if urlparse(canonical).path == f"/note/{vid}":
+        raise OMRError(f"无法取得抖音图文信息：{reason}", exit_code=4)
+
     return ContentManifest(
         platform="douyin",
         original_url=original_url,
         canonical_url=canonical,
         content_type="video",
         title=f"抖音视频 {vid}",
+        title_is_placeholder=True,
         subtitle_probe=SubtitleProbe(
             status="inaccessible",
             reason=reason or "无法在探测预算内取得字幕元数据",

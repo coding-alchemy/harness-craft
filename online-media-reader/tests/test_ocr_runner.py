@@ -13,6 +13,8 @@ import sys
 import textwrap
 from pathlib import Path
 
+import pytest
+
 MODULE_DIR = Path(__file__).resolve().parent.parent / "skills" / "online-media-reader"
 RUNNER = MODULE_DIR / "scripts" / "omr" / "ocr_runner.py"
 
@@ -262,3 +264,25 @@ def test_worker_passes_small_supported_input_through(work_root):
     result = run_runner(work_root, small, STUB_REPORT_PATH)
     assert result.returncode == 0, result.stderr
     assert json.loads(result.stdout)["text"] == str(small)
+
+
+@pytest.mark.parametrize("output", [
+    "{}", "null", '{"text":null}', "invalid", '{"text":"  "}',
+    pytest.param(r'{"text":"\ud800"}', id="surrogate"),
+])
+def test_cr06_worker(work_root, monkeypatch, output):
+    from omr import ocr
+    from omr.model import OMRError
+
+    image = _write_image(work_root)
+    monkeypatch.setenv("OMR_OCR_BIN", "fake-ocr")
+    monkeypatch.setattr(
+        ocr.subprocess, "run",
+        lambda argv, **kwargs: subprocess.CompletedProcess(argv, 0, output, ""),
+    )
+    if output == '{"text":"  "}':
+        assert ocr.ocr_image(image, work_root, work_root / "cache") is None
+    else:
+        with pytest.raises(OMRError, match="OCR") as exc:
+            ocr.ocr_image(image, work_root, work_root / "cache")
+        assert exc.value.exit_code == 1

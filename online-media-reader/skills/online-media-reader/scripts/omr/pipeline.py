@@ -5,11 +5,12 @@
 """
 
 import re
+from http.client import HTTPException
 from pathlib import Path
 from urllib.parse import urlparse
 
 from . import browser_session, media, review
-from .model import ContentManifest, ReviewState
+from .model import AccessRestrictedError, ContentManifest, OMRError, ReviewState
 from .subtitles import assess_track, choose_track, track_from_asr_segments
 
 ASR_LABEL = "语音转写（ASR）"
@@ -22,18 +23,37 @@ def process(manifest: ContentManifest, workdir: Path, artifacts_dir: Path,
         from . import ocr as ocr_module
 
         images_dir = workdir / "images"
-        images_dir.mkdir(exist_ok=True)
         for image in manifest.image_items:
-            if image.ocr_text is None:
+            if image.ocr_text is not None:
+                continue
+            operation = "下载"
+            try:
+                images_dir.mkdir(exist_ok=True)
                 suffix = Path(urlparse(image.url).path).suffix
                 suffix = suffix if re.fullmatch(r"\.[0-9A-Za-z]{1,8}", suffix) else ".img"
                 dest = images_dir / f"{image.index:03d}{suffix}"
                 media.download_image(image.url, dest)
+                operation = "OCR"
                 image.ocr_text = ocr_module.ocr_image(
                     dest,
                     workdir / "ocr",
                     workdir.parent.parent / "tools" / "paddleocr",
                 )
+            except Exception as exc:
+                label = "图片下载失败" if operation == "下载" else "图片 OCR 失败"
+                if isinstance(exc, OMRError):
+                    code, reason = exc.exit_code, str(exc)
+                else:
+                    code = 1
+                    if operation == "下载" and isinstance(exc, (HTTPException, OSError, ValueError)):
+                        code = 4
+                    reason = f"{type(exc).__name__}: {exc}"
+                if not reason.startswith(label):
+                    reason = f"{label}：{reason}"
+                error_type = (
+                    AccessRestrictedError if isinstance(exc, AccessRestrictedError) else OMRError
+                )
+                raise error_type(f"第 {image.index} 张{reason}", exit_code=code) from exc
         if any(i.ocr_text for i in manifest.image_items):
             manifest.processing_path = "图片 OCR"
         else:
@@ -117,8 +137,11 @@ def _ensure_media_access(manifest, workdir):
 def _acquire_audio(manifest, dest, workdir):
     """取得转写用音频：优先经页面验证的直连地址，否则 yt-dlp。"""
     sources = manifest.media_sources
-    if sources.audio:
-        media.download_direct(sources.audio, dest, referer=sources.referer)
+    direct = sources.audio or (
+        sources.muxed if manifest.platform == "xiaohongshu" else None
+    )
+    if direct:
+        media.download_direct(direct, dest, referer=sources.referer)
     else:
         media.download_media(
             manifest.canonical_url, dest, mode="audio", cookies=manifest.cookie_file
@@ -143,7 +166,7 @@ def _download_keep_copy(manifest, artifacts_dir: Path, workdir: Path):
             )
             media.mux_av(video_tmp, audio_tmp, staging)
         elif sources.muxed:
-            # 合成流（抖音 playwm）：音视频一体，先落到运行工作区。
+            # 合成流音视频一体，先落到运行工作区。
             media.download_direct(sources.muxed, staging, referer=sources.referer)
         else:
             media.download_media(
@@ -160,15 +183,15 @@ def _download_keep_copy(manifest, artifacts_dir: Path, workdir: Path):
 
 
 def _transcription_context(manifest):
-    values = []
-    if manifest.title:
-        values.append(f"标题：{' '.join(manifest.title.split())}")
-    if manifest.author:
-        values.append(f"作者：{' '.join(manifest.author.split())}")
-    context = "；".join(values)[:240]
-    if not re.search(r"[\u3400-\u9fff]", context):
+    title = "" if manifest.title_is_placeholder else manifest.title
+    fields = [
+        (label, " ".join((value or "").split()))
+        for label, value in (("标题", title), ("作者", manifest.author))
+    ]
+    if not any(re.search(r"[\u3400-\u9fff]", value) for _, value in fields):
         return None, None
-    return "zh", context
+    prompt = "；".join(f"{label}：{value}" for label, value in fields if value)
+    return "zh", prompt[:240]
 
 
 def _delete_cookie(manifest):

@@ -5,7 +5,7 @@ import math
 import time
 from urllib.error import HTTPError, URLError
 
-from .model import SubtitleProbe, SubtitleTrack
+from .model import OMRError, SubtitleProbe, SubtitleTrack
 
 # 覆盖率低于该阈值或存在大缺口时判定不可靠，触发转写
 MIN_COVERAGE = 0.8
@@ -207,61 +207,100 @@ def finalize_probe(manifest):
 
 
 def parse_webvtt(text):
-    """解析 WebVTT/SRT 字幕文本为 Cue 列表；空字幕返回 []。"""
+    """解析 WebVTT/SRT 字幕。空字幕返回 []，时间损坏抛出 ValueError。"""
     import re
 
     from .model import SubtitleCue
 
+    seconds = r"[0-9]+(?:[.,][0-9]+)?"
+    stamp = rf"(?:[0-9]+:){{0,2}}{seconds}"
+    settings = r"(?:[ \t]+[^:\s]+:\S+)*"
+    timing = re.compile(rf"({stamp})(\D+)({stamp}){settings}")
+
     def to_seconds(stamp):
-        stamp = stamp.strip().replace(",", ".")
-        parts = stamp.split(":")
+        parts = stamp.replace(",", ".").split(":")
         seconds = 0.0
-        for part in parts:
-            seconds = seconds * 60 + float(part)
+        for index, part in enumerate(parts):
+            value = float(part)
+            if value >= 60 and not (len(parts) == 3 and index == 0):
+                raise ValueError(f"字幕时间字段超出范围：{stamp}")
+            seconds = seconds * 60 + value
+        if not math.isfinite(seconds):
+            raise ValueError(f"字幕时间不是有限数值：{stamp}")
         return seconds
 
     cues = []
     block = []
+    first_block = True
     for line in text.splitlines() + [""]:
         if line.strip():
             block.append(line)
             continue
-        if block:
-            m = re.search(
-                r"(\d[\d:.]+)\s*-->\s*(\d[\d:.]+)", "\n".join(block)
-            )
-            if m:
-                timing_index = next(
-                    i for i, line in enumerate(block) if "-->" in line
-                )
-                payload = block[timing_index + 1:]
-                text_payload = " ".join(payload).strip()
+        if not block:
+            continue
+        lines, block = block, []
+        heading = lines[0].strip().lstrip("\ufeff")
+        is_header = first_block and re.match(r"WEBVTT(?:[ \t]|$)", heading)
+        first_block = False
+        if is_header or re.match(r"NOTE(?:[ \t]|$)", heading):
+            continue
+        for timing_index, candidate in enumerate(lines[:2]):
+            if "-->" in candidate:
+                match = timing.fullmatch(candidate.strip())
+                if match is None or match[2].strip(" \t") != "-->":
+                    raise ValueError(f"字幕时间行格式无效：{candidate}")
+                start, end = to_seconds(match[1]), to_seconds(match[3])
+                text_payload = " ".join(lines[timing_index + 1:]).strip()
                 if text_payload:
-                    cues.append(
-                        SubtitleCue(
-                            start=to_seconds(m.group(1)),
-                            end=to_seconds(m.group(2)),
-                            text=text_payload,
-                        )
-                    )
-            block = []
+                    cues.append(SubtitleCue(start=start, end=end, text=text_payload))
+                break
+        else:
+            # 有合法计时行时，前一行可以是任意标识。单个时刻内的冒号或小数点也不是分隔符。
+            for candidate in lines[:2]:
+                candidate = candidate.strip()
+                if timing.fullmatch(candidate) and not re.fullmatch(stamp, candidate):
+                    raise ValueError(f"字幕时间行格式无效：{candidate}")
     return cues
 
 
-def track_from_asr_segments(segments):
-    """把 faster-whisper 段落转换为 ASR 字幕轨。"""
+def _asr_time(segment, field, position):
+    prefix = f"语音转写第 {position} 段"
+    try:
+        value = segment[field]
+    except KeyError as exc:
+        raise OMRError(f"{prefix}缺少 {field} 时间字段") from exc
+    if isinstance(value, bool):
+        raise OMRError(f"{prefix}的 {field} 时间不能为布尔值")
+    try:
+        seconds = float(value)
+    except (TypeError, ValueError) as exc:
+        raise OMRError(f"{prefix}的 {field} 时间须为数字") from exc
+    except OverflowError as exc:
+        raise OMRError(f"{prefix}的 {field} 时间溢出") from exc
+    if not math.isfinite(seconds):
+        raise OMRError(f"{prefix}的 {field} 时间须为有限秒数")
+    return seconds
+
+
+def track_from_asr_segments(segments: list[dict]) -> SubtitleTrack:
+    """校验有文字的转写段并保留原顺序。"""
     from .model import SubtitleCue
 
-    return SubtitleTrack(
-        language="asr",
-        kind="asr",
-        cues=[
-            SubtitleCue(
-                start=float(s["start"]),
-                end=float(s["end"]),
-                text=s["text"].strip(),
-            )
-            for s in segments
-            if isinstance(s.get("text"), str) and s["text"].strip()
-        ],
-    )
+    cues = []
+    for position, segment in enumerate(segments, start=1):
+        text = segment.get("text")
+        if not isinstance(text, str) or not (text := text.strip()):
+            continue
+        start = _asr_time(segment, "start", position)
+        end = _asr_time(segment, "end", position)
+        prefix = f"语音转写第 {position} 段"
+        if start < 0 or end < 0:
+            raise OMRError(f"{prefix}起止时间不能为负数")
+        if end < start:
+            raise OMRError(f"{prefix}结束时间早于开始时间")
+        if end == start:
+            raise OMRError(f"{prefix}起止时间相同")
+        if cues and start < cues[-1].start:
+            raise OMRError(f"{prefix}开始时间早于上一段")
+        cues.append(SubtitleCue(start=start, end=end, text=text))
+    return SubtitleTrack(language="asr", kind="asr", cues=cues)

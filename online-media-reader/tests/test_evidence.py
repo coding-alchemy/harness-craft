@@ -14,6 +14,8 @@ import tempfile
 import textwrap
 from pathlib import Path
 
+import pytest
+
 MODULE_DIR = Path(__file__).resolve().parent.parent / "skills" / "online-media-reader"
 ENTRY = MODULE_DIR / "scripts" / "read.py"
 REVIEW_ENTRY = MODULE_DIR / "scripts" / "review.py"
@@ -310,3 +312,137 @@ def test_evidence_write_failure_is_a_structured_error(work_root):
             raise AssertionError("写入到目录占位文件应失败")
     finally:
         (workspace.evidence_dir / "index.json").unlink()
+
+
+@pytest.mark.parametrize(("platform", "url"), [
+    ("douyin", "https://www.douyin.com/note/123"),
+    ("xiaohongshu", "https://www.xiaohongshu.com/explore/abc"),
+])
+@pytest.mark.parametrize(("failure", "operation", "reason", "code", "index"), [
+    ("download", "下载", "No such file or directory", 4, 2),
+    pytest.param("truncated", "下载", "IncompleteRead", 4, 2, id="truncated"),
+    ("partial", "下载", "资源不完整", 4, 2),
+    ("nonzero", "OCR", "模型加载失败", 1, 2),
+    ("timeout", "OCR", "600 秒", 1, 2),
+    ("{}", "OCR", "输出无效", 1, 2),
+    ("null", "OCR", "输出无效", 1, 2),
+    ('{"text":null}', "OCR", "输出无效", 1, 2),
+    ("model:None", "OCR", "OCR 模型未返回图片识别结果", 1, 2),
+    ("model:[{}]", "OCR", "无效的 rec_texts", 1, 2),
+    ("model:[{'rec_texts': None}]", "OCR", "无效的 rec_texts", 1, 2),
+    ("invalid", "OCR", "输出无效", 1, 2),
+    pytest.param(r'{"text":"\ud800"}', "OCR", "输出无效", 1, 2, id="surrogate"),
+    ("dependency", "OCR", "缺少 PaddleOCR", 3, 1),
+    ("launch", "OCR", "worker unavailable", 1, 2),
+    ("interrupt", "", "用户中断", 130, 2),
+])
+def test_cr06_image_error(work_root, monkeypatch, capsys, platform, url,
+                          failure, operation, reason, code, index):
+    sys.path.insert(0, str(MODULE_DIR / "scripts"))
+    import read
+    from omr import media, ocr
+
+    fixture = gallery_fixture(work_root)
+    cookie = work_root / "fixture-cookies.txt"
+    cookie.write_text("secret", encoding="utf-8")
+    fixture.update(platform=platform, original_url=url, canonical_url=url, cookie_file=str(cookie))
+    fixture["image_items"].append({"index": 3, "url": fixture["image_items"][0]["url"]})
+    monkeypatch.setenv("OMR_FIXTURE", write_fixture(work_root, "gallery.json", fixture))
+    monkeypatch.chdir(work_root)
+    calls = []
+    model_failure = failure.startswith("model:")
+    run_worker = subprocess.run
+
+    def worker(argv, **kwargs):
+        filename = Path(argv[2] if model_failure else argv[1]).name
+        calls.append(filename)
+        if model_failure:
+            return run_worker(argv, **kwargs)
+        if filename in {"001.txt", "003.txt"}:
+            return subprocess.CompletedProcess(argv, 0, '{"text":"第一张"}', "")
+        assert filename == "002.txt"
+        if failure == "nonzero":
+            return subprocess.CompletedProcess(argv, 1, "", "初始化\n模型加载失败\n")
+        if failure == "timeout":
+            raise subprocess.TimeoutExpired(argv, kwargs["timeout"])
+        if failure == "launch":
+            raise FileNotFoundError("worker unavailable")
+        if failure == "interrupt":
+            raise KeyboardInterrupt
+        return subprocess.CompletedProcess(argv, 0, failure, "")
+
+    monkeypatch.setattr(ocr.subprocess, "run", worker)
+    if model_failure:
+        from PIL import Image
+
+        for name in ("img1.txt", "img2.txt"):
+            Image.new("RGB", (16, 16)).save(work_root / name, format="PNG")
+        model_result = failure.removeprefix("model:")
+        (work_root / "paddleocr.py").write_text(textwrap.dedent(f"""\
+            from pathlib import Path
+
+            class PaddleOCR:
+                def __init__(self, **kwargs):
+                    pass
+
+                def predict(self, image):
+                    if Path(image).stem == "002":
+                        return {model_result}
+                    return [{{"rec_texts": ["第一张"]}}]
+            """), encoding="utf-8")
+        monkeypatch.syspath_prepend(str(work_root))
+        monkeypatch.setenv("PYTHONPATH", str(work_root))
+        monkeypatch.delenv("OMR_OCR_BIN", raising=False)
+    elif failure == "dependency":
+        monkeypatch.delenv("OMR_OCR_BIN", raising=False)
+        monkeypatch.delitem(sys.modules, "paddleocr", raising=False)
+        monkeypatch.setattr(ocr.importlib.util, "find_spec", lambda name: None)
+    else:
+        monkeypatch.setenv("OMR_OCR_BIN", "fake-ocr")
+    if failure == "download":
+        (work_root / "img2.txt").unlink()
+    elif failure in ("truncated", "partial"):
+        from test_subtitle_probe import http_response
+
+        urlopen = media.urlopen
+
+        def open_image(image_url, **kwargs):
+            if image_url == fixture["image_items"][1]["url"]:
+                if failure == "partial":
+                    return http_response(b"Content-Range: bytes 0-4/10\r\n\r\nshort", 206)
+                return http_response(b"Content-Length: 10\r\n\r\nshort")
+            return urlopen(image_url, **kwargs)
+
+        monkeypatch.setattr(media, "urlopen", open_image)
+
+    old = work_root / "old"
+    evidence = old / "evidence"
+    evidence.mkdir(parents=True)
+    old_index = evidence / "index.json"
+    old_index.write_bytes(b'{"entries":[]}')
+    out = old / "content.md"
+    out.write_bytes(b"old report\n")
+    rc = read.main([url, "--output", str(out)])
+    captured = capsys.readouterr()
+    assert captured.out == ""
+    err = json.loads(captured.err)
+    assert rc == code and err["stage"] == "processing"
+    expected = [reason] if failure == "interrupt" else [f"第 {index} 张", operation, reason]
+    assert all(part in err["error"] for part in expected), err
+    if failure != "dependency":
+        assert calls == (["001.txt"] if operation == "下载" else ["001.txt", "002.txt"])
+    else:
+        assert calls == []
+    run = Path(err["run_dir"])
+    saved = json.loads((run / "manifest.json").read_text(encoding="utf-8"))
+    assert all(saved[k] == err[k] for k in ("status", "stage", "error"))
+    assert out.read_bytes() == b"old report\n"
+    assert old_index.read_bytes() == b'{"entries":[]}'
+    if operation == "OCR" and index == 2:
+        assert "002.txt" in err["error"]
+    assert not (run / "work/images/003.txt").exists()
+    assert not (run / "content.md").exists()
+    assert not (run / "evidence/index.json").exists()
+    assert not (run / "review/input.json").exists()
+    assert not list(run.rglob("*cookie*"))
+    assert not cookie.exists()

@@ -13,6 +13,8 @@ import textwrap
 from pathlib import Path
 from urllib.request import HTTPCookieProcessor
 
+import pytest
+
 MODULE_DIR = Path(__file__).resolve().parent.parent / "skills" / "online-media-reader"
 SCRIPTS = MODULE_DIR / "scripts"
 ENTRY = SCRIPTS / "read.py"
@@ -309,10 +311,10 @@ def _gallery_item(note_id=GALLERY_NOTE_ID, image_count=2, with_images=True):
     return item
 
 
-def _gallery_html(item, note_id=GALLERY_NOTE_ID):
+def _gallery_html(item, note_id=GALLERY_NOTE_ID, preceding_items=()):
     data = {
         "loaderData": {
-            f"note_({note_id})/page": {"videoInfoRes": {"item_list": [item]}}
+            f"note_({note_id})/page": {"videoInfoRes": {"item_list": [*preceding_items, item]}}
         }
     }
     return "<script>window._ROUTER_DATA = " + json.dumps(data) + "</script>"
@@ -326,7 +328,7 @@ def test_note_url_normalizes_keeping_note_form():
     assert canonical == f"https://www.douyin.com/note/{GALLERY_NOTE_ID}"
 
 
-def test_short_link_expanding_to_note_keeps_note_form(monkeypatch):
+def _stub_short_note(monkeypatch):
     class Response:
         def __enter__(self):
             return self
@@ -342,6 +344,10 @@ def test_short_link_expanding_to_note_keeps_note_form(monkeypatch):
             return Response()
 
     monkeypatch.setattr(douyin_adapter, "build_opener", lambda: Opener())
+
+
+def test_short_link_expanding_to_note_keeps_note_form(monkeypatch):
+    _stub_short_note(monkeypatch)
     vid, canonical = douyin_adapter.normalize_url("https://v.douyin.com/AbCdEf0/")
     assert vid == GALLERY_NOTE_ID
     assert canonical == f"https://www.douyin.com/note/{GALLERY_NOTE_ID}"
@@ -424,3 +430,199 @@ def test_gallery_download_uses_image_url_not_video(monkeypatch, work_root):
         f"https://www.douyin.com/note/{GALLERY_NOTE_ID}", work_root
     )
     assert manifest.media_sources == douyin_adapter.MediaSources()
+
+
+_NOTE = f"https://www.douyin.com/note/{GALLERY_NOTE_ID}"
+_SHORT = "https://v.douyin.com/AbCdEf0/"
+_VIDEO = f"https://www.douyin.com/video/{GALLERY_NOTE_ID}"
+_MODAL = f"https://www.douyin.com/user/self?modal_id={GALLERY_NOTE_ID}"
+
+
+@pytest.mark.parametrize("url", [_NOTE, _SHORT, _VIDEO, _MODAL])
+def test_cr04_route(url, monkeypatch, work_root, capsys):
+    import read
+
+    _stub_short_note(monkeypatch)
+    monkeypatch.chdir(work_root)
+    monkeypatch.setattr(douyin_adapter, "_direct_html", lambda *_a, **_kw: "")
+
+    def timeout(*_args, **_kwargs):
+        raise TimeoutError("timeout")
+
+    monkeypatch.setattr(douyin_adapter.browser_session, "anonymous_cookie_jar", timeout)
+    if url in (_VIDEO, _MODAL):
+        assert read.main([url, "--probe-only"]) == 0
+        decision = json.loads(capsys.readouterr().out)
+        assert (decision["status"], decision["decision"]) == ("inaccessible", "use_asr")
+        manifest = douyin_adapter.fetch(url, work_root)
+        assert manifest.content_type == "video"
+        assert manifest.subtitle_probe.status == "inaccessible"
+        return
+
+    video_calls = []
+
+    def load_video(*_args, **_kwargs):
+        video_calls.append(True)
+        pytest.fail("图文失败不得进入视频路径")
+
+    monkeypatch.setattr(read, "process", load_video)
+    for probe_only in (True, False):
+        args = [url, "--probe-only"] if probe_only else [url]
+        rc = read.main(args)
+        captured = capsys.readouterr()
+        assert rc == 4, (captured.out, captured.err)
+        error = json.loads(captured.err)
+        assert error["stage"] == ("probing" if probe_only else "fetching")
+        assert "图文" in error["error"] and "timeout" in error["error"]
+        assert not video_calls
+        if probe_only:
+            assert error["run_dir"] is None
+        else:
+            manifest = json.loads((Path(error["run_dir"]) / "manifest.json").read_text())
+            assert manifest["stage"] == "fetching"
+            assert manifest["error"] == error["error"]
+        assert not list(work_root.rglob("cookies.txt"))
+
+
+@pytest.mark.parametrize("url", [_NOTE, _SHORT, _VIDEO, _MODAL])
+def test_cr04_candidates(url, monkeypatch, work_root, capsys):
+    import read
+
+    _stub_short_note(monkeypatch)
+    monkeypatch.chdir(work_root)
+    item = _gallery_item(image_count=3)
+    item["video"] = {"duration": 1000, "play_addr": {"url_list": ["ignored"]}}
+    item["music"] = {"play_url": {"url_list": ["ignored"]}}
+    monkeypatch.setattr(douyin_adapter, "_direct_html",
+                        lambda *_a, **_kw: _gallery_html(item, preceding_items=(None, "坏条目")))
+
+    for second in ({"url_list": [" ", "B"]}, {"download_url_list": ["B"]}):
+        item["images"][1] = second
+        gallery = douyin_adapter.fetch(url, work_root)
+        assert [(i.index, i.url) for i in gallery.image_items] == [
+            (1, "https://p3-sign.douyinpic.com/img-1-a"), (2, "B"),
+            (3, "https://p3-sign.douyinpic.com/img-3-a"),
+        ]
+        assert gallery.media_sources == douyin_adapter.MediaSources()
+        assert read.main([url, "--probe-only"]) == 0
+        assert json.loads(capsys.readouterr().out)["decision"] == "use_ocr"
+
+    for second in (None, {"url_list": [None, " "], "download_url_list": [""]}):
+        item["images"][1] = second
+        for probe_only in (True, False):
+            with pytest.raises(OMRError, match="第 2 张") as exc:
+                douyin_adapter.fetch(url, work_root, probe_only=probe_only)
+            assert exc.value.exit_code == 4
+
+    for broken_gallery in ([], {"url_list": ["B"]}, "B"):
+        item["images"] = broken_gallery
+        with pytest.raises(OMRError, match="缺少有效图集") as exc:
+            douyin_adapter.fetch(url, work_root)
+        assert exc.value.exit_code == 4
+
+
+@pytest.mark.parametrize("scenario", [
+    "gallery", "id_only", "video_field", "wrong_id", "budget",
+    "restricted_direct", "restricted_ssr",
+])
+def test_cr04_route_after_shell(scenario, monkeypatch, work_root, capsys):
+    import read
+
+    monkeypatch.chdir(work_root)
+    requests = []
+    item = _gallery_item()
+    if scenario == "wrong_id":
+        item["aweme_id"] = "123"
+    elif scenario in {"id_only", "video_field"}:
+        item = {"aweme_id": GALLERY_NOTE_ID}
+        if scenario == "video_field":
+            item.update(aweme_type=0, video={"duration": 1000})
+
+    def direct(*_args, **_kwargs):
+        requests.append("direct")
+        return "登录后查看" if scenario == "restricted_direct" else ""
+
+    def browser(_url, workdir, **_kwargs):
+        requests.append("browser")
+        cookie = workdir / "cookies.txt"
+        cookie.write_text("# Netscape HTTP Cookie File\n")
+        return cookie
+
+    def ssr(_opener, req, _timeout, *, check_error):
+        assert req.full_url == _NOTE
+        requests.append("ssr")
+        if scenario == "restricted_ssr":
+            return "登录后查看"
+        return _gallery_html(item)
+
+    if scenario == "budget":
+        class Budget:
+            elapsed_ms = 30000
+
+            def remaining(self):
+                if requests:
+                    raise douyin_adapter.ProbeDeadlineExceeded("预算已耗尽")
+                return 30
+
+        monkeypatch.setattr(douyin_adapter, "SubtitleProbeBudget", Budget)
+
+    monkeypatch.setattr(douyin_adapter, "_direct_html", direct)
+    monkeypatch.setattr(douyin_adapter.browser_session, "anonymous_cookie_jar", browser)
+    monkeypatch.setattr(douyin_adapter, "open_text", ssr)
+    monkeypatch.setattr(read, "process", lambda *_a, **_kw: pytest.fail("不应处理媒体"))
+
+    for probe_only in ((True,) if scenario == "gallery" else (True, False)):
+        requests.clear()
+        rc = read.main([_NOTE, "--probe-only"] if probe_only else [_NOTE])
+        captured = capsys.readouterr()
+        if scenario == "gallery":
+            assert rc == 0
+            assert json.loads(captured.out)["decision"] == "use_ocr"
+        else:
+            assert rc == 4, (captured.out, captured.err)
+            error = json.loads(captured.err)
+            assert error["stage"] == ("probing" if probe_only else "fetching")
+            expected = {
+                "budget": "预算", "restricted_direct": "登录后查看",
+                "restricted_ssr": "登录后查看",
+                "wrong_id": "未返回", "id_only": "无法判定", "video_field": "无法判定",
+            }
+            assert expected[scenario] in error["error"]
+            if not scenario.startswith("restricted"):
+                assert "无法取得抖音图文信息" in error["error"]
+        expected_requests = ["direct"]
+        if scenario not in {"budget", "restricted_direct"}:
+            expected_requests += ["browser", "ssr"]
+        assert requests == expected_requests
+        assert not list(work_root.rglob("cookies.txt"))
+
+
+@pytest.mark.parametrize("probe_only", [True, False])
+def test_cr04_route_direct_unclassified_then_anonymous_gallery(
+    probe_only, monkeypatch, work_root
+):
+    # A matching ID and video fields do not establish the content type.
+    partial = {"aweme_id": GALLERY_NOTE_ID, "video": {"duration": 1000}}
+    monkeypatch.setattr(douyin_adapter, "_direct_html",
+                        lambda *_a, **_kw: _gallery_html(partial))
+    requests = []
+
+    def browser(_url, workdir, **_kwargs):
+        requests.append("browser")
+        cookie = workdir / "cookies.txt"
+        cookie.write_text("# Netscape HTTP Cookie File\n")
+        return cookie
+
+    def ssr(_opener, req, _timeout, *, check_error):
+        requests.append(req.full_url)
+        return _gallery_html(_gallery_item())
+
+    monkeypatch.setattr(douyin_adapter.browser_session, "anonymous_cookie_jar", browser)
+    monkeypatch.setattr(douyin_adapter, "open_text", ssr)
+
+    gallery = douyin_adapter.fetch(_NOTE, work_root, probe_only=probe_only)
+
+    assert requests == ["browser", _NOTE]
+    assert gallery.content_type == "image_gallery"
+    assert [image.index for image in gallery.image_items] == [1, 2]
+    assert gallery.media_sources == douyin_adapter.MediaSources()

@@ -12,6 +12,7 @@ import argparse
 import json
 import os
 import sys
+from collections.abc import Mapping
 from pathlib import Path
 
 
@@ -74,10 +75,16 @@ def main():
         use_doc_unwarping=False,
         use_textline_orientation=False,
     )
-    result = list(engine.predict(_to_supported(args.image_path, str(workdir))) or [])
+    prediction = engine.predict(_to_supported(args.image_path, str(workdir)))
+    results = list(prediction) if prediction is not None else []
+    if not results:
+        raise ValueError("OCR 模型未返回图片识别结果")
     lines = []
-    for res in result or []:
-        lines.extend(res.get("rec_texts") or [])
+    for result in results:
+        texts = result.get("rec_texts") if isinstance(result, Mapping) else None
+        if not isinstance(texts, list) or any(not isinstance(text, str) for text in texts):
+            raise ValueError("OCR 模型返回无效的 rec_texts，预期文字列表")
+        lines.extend(texts)
     payload = json.dumps({"text": "\n".join(lines)}, ensure_ascii=False)
     result_stream.write(payload)
     result_stream.flush()

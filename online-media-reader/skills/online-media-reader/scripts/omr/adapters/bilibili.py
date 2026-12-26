@@ -7,11 +7,13 @@
 
 import datetime
 import json
+import math
 import re
 from urllib.parse import urlparse, parse_qs
 from urllib.request import Request, build_opener
 
 from ..model import (
+    AccessRestrictedError,
     ContentManifest,
     MediaSources,
     OMRError,
@@ -34,15 +36,17 @@ PLAYER_API = "https://api.bilibili.com/x/player/wbi/v2"
 PLAYURL_API = "https://api.bilibili.com/x/player/playurl"
 
 
+def _request_json(url, timeout):
+    text = fetch_text(
+        url, ua=UA_DESKTOP, referer="https://www.bilibili.com/",
+        timeout=timeout, check_error=_checked_json,
+    )
+    return _checked_json(text)
+
+
 def _get_json(url, timeout=30):
     try:
-        payload = fetch_text(
-            url,
-            ua=UA_DESKTOP,
-            referer="https://www.bilibili.com/",
-            timeout=timeout,
-        )
-        return json.loads(payload)
+        return _request_json(url, timeout)
     except ValueError:
         raise OMRError("B站接口返回数据解析失败，页面结构可能已变化。", exit_code=4)
     except OSError:
@@ -84,20 +88,26 @@ def fetch(url, workdir, probe_only=False):
 
     try:
         view = _get_json(f"{VIEW_API}?bvid={bvid}", timeout=budget.remaining())
+    except AccessRestrictedError:
+        raise
     except (ProbeDeadlineExceeded, OMRError) as exc:
         return _inaccessible_manifest(url, canonical, bvid, str(exc), budget)
     if view.get("code") != 0:
         raise OMRError(f"B站视频信息获取失败：{view.get('message', '未知错误')}", exit_code=4)
     data = view["data"]
+    if _bvid_mismatches(data, bvid):
+        raise OMRError("B站元数据的视频 ID 与请求不匹配。", exit_code=4)
     pages = data.get("pages", [])
     if not (1 <= page <= max(len(pages), 1)):
         raise OMRError(f"分 P 超出范围：p={page}", exit_code=4)
     page_data = pages[page - 1] if pages else data
+    if pages and _number_mismatches(page_data.get("page"), page):
+        raise OMRError("B站元数据返回的分 P 与请求不匹配。", exit_code=4)
     cid = page_data["cid"]
     duration = page_data.get("duration") or data.get("duration")
 
     tracks, subtitle_probe = _probe_subtitle_tracks(
-        bvid, cid, duration, budget=budget
+        bvid, cid, duration, page=page, budget=budget
     )
     media_sources = MediaSources() if probe_only else _resolve_media_sources(bvid, cid)
 
@@ -123,6 +133,8 @@ def _resolve_media_sources(bvid, cid):
         payload = _get_json(
             f"{PLAYURL_API}?bvid={bvid}&cid={cid}&fnval=16&qn=64"
         )
+    except AccessRestrictedError:
+        raise
     except OMRError:
         return MediaSources()
     dash = (payload.get("data") or {}).get("dash") or {}
@@ -151,6 +163,33 @@ def _resolve_media_sources(bvid, cid):
     )
 
 
+def _bvid_mismatches(data, bvid):
+    found = data.get("bvid")
+    return isinstance(found, str) and bool(found.strip()) and found.strip() != bvid
+
+
+def _number_mismatches(found, expected):
+    # 可比的分 P 标识既可能是整数，也可能是数字字符串。
+    value = str(found).strip()
+    if not (value.isascii() and value.isdecimal()):
+        return False
+    return value.lstrip("0") != str(expected).strip().lstrip("0")
+
+
+def _checked_json(text):
+    payload = json.loads(text)
+    message = payload.get("message") if isinstance(payload, dict) else None
+    # 只识别顶层消息中独立的观看限制，允许前后附带提示。
+    restriction = (
+        r"(?:该|此|本|当前)?视频(?:需要登录后观看|仅限登录用户观看|仅限大会员观看|仅限付费用户观看"
+        r"|需要验证码后观看|需要验证(?:码)?才能观看|为私密视频"
+        r"|仅限(?:中国大陆|港澳台|指定)地区观看|因地区限制无法观看)"
+    )
+    if isinstance(message, str) and re.search(rf"(?<!\w){restriction}(?!\w)", message):
+        raise AccessRestrictedError(message, exit_code=4)
+    return payload
+
+
 def _subtitle_kind(sub):
     return (
         "auto"
@@ -160,85 +199,101 @@ def _subtitle_kind(sub):
 
 
 def _probe_json(url, budget):
-    return run_probe_request(
-        lambda timeout: json.loads(
-            fetch_text(
-                url,
-                ua=UA_DESKTOP,
-                referer="https://www.bilibili.com/",
-                timeout=timeout,
-            )
-        ),
-        budget,
-    )
+    return run_probe_request(lambda timeout: _request_json(url, timeout), budget)
 
 
-def _probe_subtitle_tracks(bvid, cid, duration, budget=None):
-    budget = budget or SubtitleProbeBudget()
+def _subtitle_seconds(value):
+    if isinstance(value, bool):
+        raise ValueError("布尔值不是字幕时间")
+    seconds = float(value)
+    if not math.isfinite(seconds):
+        raise ValueError("字幕时间必须有限")
+    return seconds
+
+
+def _probe_subtitle_tracks(bvid, cid, duration, *, page, budget):
+    def unavailable(status, reason):
+        return [], SubtitleProbe(
+            status=status, reason=reason, elapsed_ms=budget.elapsed_ms
+        )
+
     try:
         player = _probe_json(f"{PLAYER_API}?bvid={bvid}&cid={cid}", budget)
+    except AccessRestrictedError:
+        raise
     except (ProbeDeadlineExceeded, OMRError, OSError) as exc:
-        return [], SubtitleProbe(
-            status="inaccessible", reason=str(exc), elapsed_ms=budget.elapsed_ms
-        )
+        return unavailable("inaccessible", str(exc) or "字幕接口访问失败")
     except ValueError:
-        return [], SubtitleProbe(
-            status="invalid",
-            reason="字幕接口返回的数据无法解析",
-            elapsed_ms=budget.elapsed_ms,
-        )
+        return unavailable("invalid", "字幕接口返回的数据无法解析")
 
-    if player.get("code") != 0:
-        return [], SubtitleProbe(
-            status="inaccessible",
-            reason=f"字幕接口返回：{player.get('message', '未知错误')}",
-            elapsed_ms=budget.elapsed_ms,
-        )
+    if not isinstance(player, dict) or type(player.get("code")) is not int:
+        return unavailable("invalid", "字幕接口响应格式无效")
+    if player["code"] != 0:
+        return unavailable("inaccessible", f"字幕接口返回：{player.get('message', '未知错误')}")
 
-    subtitles = (
-        ((player.get("data") or {}).get("subtitle") or {}).get("subtitles") or []
-    )
-    candidates = [sub for sub in subtitles if sub.get("subtitle_url")]
+    data = player.get("data")
+    if not isinstance(data, dict):
+        return unavailable("invalid", "字幕列表格式无效")
+    if (
+        _bvid_mismatches(data, bvid)
+        or _number_mismatches(data.get("cid"), cid)
+        or _number_mismatches(data.get("page_no"), page)
+    ):
+        return unavailable("invalid", "B站播放器响应的视频 ID 或分 P 与请求不匹配")
+    subtitle = data.get("subtitle")
+    subtitles = subtitle.get("subtitles") if isinstance(subtitle, dict) else None
+    candidates = [
+        sub for sub in subtitles
+        if isinstance(sub, dict)
+        and isinstance(sub.get("subtitle_url"), str)
+        and sub["subtitle_url"].strip()
+        and isinstance(sub.get("lan", ""), str)
+    ] if isinstance(subtitles, list) else []
     if not candidates:
-        return [], SubtitleProbe(
-            status="absent",
-            reason="平台没有返回独立字幕轨",
-            elapsed_ms=budget.elapsed_ms,
-        )
+        if data.get("need_login_subtitle") == 1:
+            return unavailable("inaccessible", "仅字幕需登录后访问")
+        if subtitles == []:
+            return unavailable("absent", "平台没有返回独立字幕轨")
+        return unavailable("invalid", "字幕列表格式无效")
 
     selected = min(
         candidates,
         key=lambda sub: subtitle_priority(sub.get("lan", ""), _subtitle_kind(sub)),
     )
-    url = selected["subtitle_url"]
+    url = selected["subtitle_url"].strip()
     if url.startswith("//"):
         url = "https:" + url
     try:
-        body = _probe_json(url, budget).get("body") or []
-        track = SubtitleTrack(
-            language=selected.get("lan", ""),
-            kind=_subtitle_kind(selected),
-            cues=[
-                SubtitleCue(
-                    start=float(c["from"]), end=float(c["to"]), text=c["content"]
-                )
-                for c in body
-                if isinstance(c, dict)
-                and isinstance(c.get("content"), str)
-                and c["content"].strip()
-            ],
-        )
+        payload = _probe_json(url, budget)
+    except AccessRestrictedError:
+        raise
     except (ProbeDeadlineExceeded, OMRError, OSError) as exc:
-        return [], SubtitleProbe(
-            status="inaccessible", reason=str(exc), elapsed_ms=budget.elapsed_ms
-        )
-    except (KeyError, TypeError, ValueError):
-        return [], SubtitleProbe(
-            status="invalid",
-            reason="字幕正文格式无效",
-            elapsed_ms=budget.elapsed_ms,
-        )
+        return unavailable("inaccessible", str(exc) or "字幕正文访问失败")
+    except ValueError:
+        return unavailable("invalid", "字幕正文格式无效")
 
+    body = payload.get("body") if isinstance(payload, dict) else None
+    if not isinstance(body, list):
+        return unavailable("invalid", "字幕正文格式无效")
+
+    try:
+        cues = [
+            SubtitleCue(
+                start=_subtitle_seconds(c["from"]),
+                end=_subtitle_seconds(c["to"]),
+                text=c["content"],
+            )
+            for c in body
+            if isinstance(c, dict)
+            and isinstance(c.get("content"), str)
+            and c["content"].strip()
+        ]
+    except (KeyError, TypeError, ValueError, OverflowError):
+        return unavailable("invalid", "字幕正文格式无效")
+
+    track = SubtitleTrack(
+        language=selected.get("lan", ""), kind=_subtitle_kind(selected), cues=cues
+    )
     return [track], probe_for_track(track, duration, budget.elapsed_ms)
 
 
@@ -249,6 +304,7 @@ def _inaccessible_manifest(original_url, canonical, bvid, reason, budget):
         canonical_url=canonical,
         content_type="video",
         title=f"B站视频 {bvid}",
+        title_is_placeholder=True,
         subtitle_probe=SubtitleProbe(
             status="inaccessible",
             reason=reason or "无法在探测预算内取得字幕元数据",

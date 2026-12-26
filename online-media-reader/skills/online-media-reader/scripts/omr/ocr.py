@@ -31,7 +31,7 @@ def require_ocr():
 
 def ocr_image(image_path, workdir, model_cache,
               timeout_seconds=DEFAULT_TIMEOUT_SECONDS):
-    """识别单张图片，返回文本；无文字或超时时按失败处理。"""
+    """识别单张图片，返回文本或无文字结果；识别失败时抛出异常。"""
     ocr_bin = os.environ.get("OMR_OCR_BIN")
     name = Path(image_path).name
     if ocr_bin:
@@ -47,12 +47,23 @@ def ocr_image(image_path, workdir, model_cache,
         raise OMRError(
             f"图片 OCR 失败（{name}）：worker 超过 {timeout_seconds} 秒未返回，已终止。"
         ) from exc
+    except OSError as exc:
+        raise OMRError(f"图片 OCR 失败（{name}）：{exc}") from exc
+    except UnicodeDecodeError as exc:
+        raise OMRError(f"图片 OCR 失败（{name}）：输出无效，无法解码。") from exc
     if result.returncode != 0:
         raise OMRError(
             f"图片 OCR 失败（{name}）：{last_error_line(result.stderr)}"
         )
     try:
-        text = json.loads(result.stdout).get("text", "")
-    except json.JSONDecodeError:
-        raise OMRError(f"图片 OCR 失败（{name}）：输出无法解析。")
+        payload = json.loads(result.stdout)
+    except (json.JSONDecodeError, RecursionError) as exc:
+        raise OMRError(f"图片 OCR 失败（{name}）：输出无效，无法解析 JSON。") from exc
+    if not isinstance(payload, dict) or not isinstance(payload.get("text"), str):
+        raise OMRError(f"图片 OCR 失败（{name}）：输出无效，须包含字符串 text。")
+    text = payload["text"]
+    try:
+        text.encode("utf-8")
+    except UnicodeEncodeError as exc:
+        raise OMRError(f"图片 OCR 失败（{name}）：输出无效，文字无法编码为 UTF-8。") from exc
     return text.strip() or None

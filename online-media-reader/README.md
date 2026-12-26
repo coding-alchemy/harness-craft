@@ -1,6 +1,8 @@
 # 在线媒体文字读取（online-media-reader）
 
-本模块提供一个可安装的 Agent Skill，唯一 Skill 源目录为 [skills/online-media-reader/](./skills/online-media-reader/)：入口 [SKILL.md](./skills/online-media-reader/SKILL.md)、主读取 [scripts/read.py](./skills/online-media-reader/scripts/read.py)、ASR 画面复核 [scripts/review.py](./skills/online-media-reader/scripts/review.py) 与条件依赖声明 [requirements.txt](./skills/online-media-reader/requirements.txt) 都在该目录内，随 Skill 整体安装。README、规格、架构图、测试和安装器留在模块根目录，不属于安装包。它从抖音、B站和小红书的公开单条链接自适应取得文字内容，输出标明来源的 Markdown。
+本模块提供一个可安装的 Agent Skill，唯一 Skill 源目录为 [skills/online-media-reader/](./skills/online-media-reader/)：入口 [SKILL.md](./skills/online-media-reader/SKILL.md)、主读取 [scripts/read.py](./skills/online-media-reader/scripts/read.py)、ASR 画面复核 [scripts/review.py](./skills/online-media-reader/scripts/review.py) 与条件依赖声明 [requirements.txt](./skills/online-media-reader/requirements.txt) 都在该目录内，随 Skill 整体安装。项目文档、测试和安装器留在仓库中，不随 Skill 安装。它从抖音、B站和小红书的公开单条链接自适应取得文字内容，输出标明来源的 Markdown。
+
+[架构与实现](./docs/architecture.md)涵盖三平台适配、文字来源选择、画面复核、证据保存与端到端耗时，并提供可离线运行的示例。
 
 ## 安装
 
@@ -31,7 +33,7 @@ python3 <SKILL目录>/scripts/read.py <URL> --probe-only
 python3 <SKILL目录>/scripts/review.py <run_dir> --corrections <corrections.json>
 ```
 
-处理路径自适应：脚本在 30 秒总预算内只验证最高优先级的平台字幕（人工 > 自动，中文优先），可靠时直接采用；字幕缺失、不可访问、无效或超时则下载媒体并用 faster-whisper 转写。中文转写会使用标题和作者作为短提示。`--probe-only` 只输出机器可读的字幕可用性决策，不下载媒体或运行 ASR；`--verify-audio` 可在字幕可靠时附加 ASR 核验。小红书与抖音图文按页面原始顺序逐图 PaddleOCR（抖音支持 `/note/<id>` 详情、官方短链与 `modal_id` 入口，图文不进入视频下载或 ASR）；平台 AI 摘要只作为补充，不替代正文。
+处理路径自适应：脚本在 30 秒总预算内只验证最高优先级的平台字幕（人工 > 自动，中文优先），可靠时直接采用；字幕缺失、不可访问、无效或超时则下载媒体并用 faster-whisper 转写。真实标题（含用作标题的描述首行）或作者含汉字（U+3400–U+9FFF）时，脚本指定中文并用这些真实字段生成短提示。其余情况由模型自动识别语言。`--probe-only` 只输出机器可读的字幕可用性决策，不下载媒体或运行 ASR；`--verify-audio` 可在字幕可靠时附加 ASR 核验。核验无文字时保留可靠字幕并注明无结果。有文字的转写段时间损坏时，主轨转写和原音核验均报原始段号，已有正文保留。小红书与抖音图文按页面原始顺序逐图 PaddleOCR（抖音支持 `/note/<id>` 详情、官方短链与 `modal_id` 入口，图文不进入视频下载或 ASR）。下载或 OCR 失败时报原图编号、环节和原因，并保留已有正文与证据。只有 OCR 成功返回空文字才在原图位置标注“未识别到文字”。平台 AI 摘要只作为补充，不替代正文。
 
 脚本交付的基础视频报告依次是原始字幕（与主字幕轨同源渲染的连续全文，无时间戳）和带时间戳字幕；Agent 在交付前依据原始字幕完成三项阅读整理——完整字幕（补齐标点、断句与段落）、完整版内容（覆盖全部实质信息的完整文章）和一句话概括，并按"来源信息及处理说明 → 一句话概括 → 完整版内容 → 完整字幕 → 原始字幕 → 分时间字幕"写回同一 `result_path`，平台摘要如有仍在字幕之后。复核纠正后各层同步更新，不存在两份独立文本。ASR 成为主文字源时，主入口为每个非空 cue 提取有界画面证据帧并返回 `review_required: true`；复核入口校验结构化纠正（全部 cue 已检查、完整替换、证据帧归属正确）后原子重渲染唯一正文。无视觉能力时提交显式 `unavailable`，保留原始 ASR 并如实记录未完成画面复核。
 
@@ -78,4 +80,4 @@ python3 -m pytest tests/ -q
 # 也可在仓库根目录运行：python3 -m pytest online-media-reader/tests -q
 ```
 
-全部测试使用固定样本与假外部命令（临时 PATH 与 `OMR_WHISPER_BIN` / `OMR_OCR_BIN`），不访问真实网络；其中 `tests/test_online_media_reader_installer.py` 覆盖安装器合同与脱离源码启动验收（共享合同实现见仓库根 [tests/installer_contract.py](../tests/installer_contract.py)）。规格与执行计划见 [specs/](./specs/)。
+全量测试需要本地 Playwright 和 Chromium，安装方法见[依赖说明](./skills/online-media-reader/requirements.txt#L16)。小红书页面测试会启动 Chromium 读取本地样本。测试不访问真实网络，下载与识别使用替代命令（临时 PATH 与 `OMR_WHISPER_BIN` / `OMR_OCR_BIN`）。其中 `tests/test_online_media_reader_installer.py` 覆盖安装器合同与脱离源码启动验收（共享合同实现见仓库根 [tests/installer_contract.py](../tests/installer_contract.py)）。
