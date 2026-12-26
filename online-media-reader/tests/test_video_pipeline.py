@@ -7,6 +7,7 @@
 
 import json
 import os
+import shlex
 import stat
 import subprocess
 import sys
@@ -14,7 +15,16 @@ import textwrap
 import types
 from pathlib import Path
 
+import pytest
+
 MODULE_DIR = Path(__file__).resolve().parent.parent / "skills" / "online-media-reader"
+sys.path.insert(0, str(MODULE_DIR / "scripts"))
+
+from omr import pipeline, whisper_runner
+from omr.model import ContentManifest, OMRError
+from omr.pipeline import _transcription_context as context
+from omr.subtitles import track_from_asr_segments
+
 ENTRY = MODULE_DIR / "scripts" / "read.py"
 FIXTURES = Path(__file__).resolve().parent / "fixtures"
 
@@ -520,9 +530,8 @@ def test_whisper_dependency_check_does_not_require_downloader(monkeypatch):
     media.require_transcribe_deps()
 
 
-def test_whisper_runner_forwards_language_and_prompt(monkeypatch, capsys, work_root):
-    from omr import whisper_runner
-
+@pytest.fixture
+def whisper_received(monkeypatch):
     received = {}
 
     class Segment:
@@ -545,6 +554,12 @@ def test_whisper_runner_forwards_language_and_prompt(monkeypatch, capsys, work_r
         "faster_whisper",
         types.SimpleNamespace(WhisperModel=FakeModel),
     )
+    return received
+
+
+def test_whisper_runner_forwards_language_and_prompt(
+    monkeypatch, capsys, work_root, whisper_received
+):
     monkeypatch.setattr(
         sys,
         "argv",
@@ -563,7 +578,7 @@ def test_whisper_runner_forwards_language_and_prompt(monkeypatch, capsys, work_r
 
     whisper_runner.main()
 
-    assert received == {
+    assert whisper_received == {
         "model": "small",
         "download_root": str(work_root / ".media" / "tools" / "faster-whisper"),
         "audio": "audio.wav",
@@ -571,3 +586,296 @@ def test_whisper_runner_forwards_language_and_prompt(monkeypatch, capsys, work_r
         "initial_prompt": "标题：舆情监测；作者：书醒时刻",
     }
     assert json.loads(capsys.readouterr().out)[0]["text"] == "舆情"
+
+
+def test_cr02_origin(monkeypatch, work_root, whisper_received):
+    from omr.adapters import douyin
+    from test_douyin import _gallery_html
+
+    url = "https://www.douyin.com/video/123"
+    item = {"aweme_id": "123", "video": {"duration": 10000}, "author": {"nickname": "小林"}}
+    monkeypatch.setattr(
+        douyin, "_direct_html", lambda *_args, **_kwargs: _gallery_html(item, "123")
+    )
+    generated = douyin.fetch(url, work_root)
+    item["desc"] = "抖音视频 123\n第二行"
+    real = douyin.fetch(url, work_root)
+    assert generated.title == real.title == "抖音视频 123"
+    assert context(generated) == ("zh", "作者：小林")
+    assert context(real) == ("zh", "标题：抖音视频 123；作者：小林")
+    assert "title_is_placeholder" not in generated.to_dict()
+    assert generated.to_dict() == real.to_dict()
+    restored = ContentManifest.from_dict(real.to_dict())
+    assert restored.title == real.title
+    assert restored.title_is_placeholder is False
+    assert context(restored) == context(real)
+
+    item.pop("desc")
+    item.pop("author")
+    placeholder_only = douyin.fetch(url, work_root)
+    assert context(placeholder_only) == (None, None)
+
+    bindir = make_fakes(work_root)
+    monkeypatch.setenv("PATH", f"{bindir}:{os.environ['PATH']}")
+    monkeypatch.setenv("OMR_WHISPER_BIN", str(bindir / "fake-whisper"))
+    monkeypatch.setenv("OMR_CALLLOG", str(work_root / "calls.log"))
+    monkeypatch.setattr(pipeline, "_ensure_media_access", lambda *_args: None)
+    monkeypatch.setattr(pipeline, "_prepare_review_evidence", lambda *_args: None)
+    workdir = work_root / ".media" / "run" / "work"
+    workdir.mkdir(parents=True)
+
+    for manifest, prompt in [
+        (generated, "作者：小林"),
+        (real, "标题：抖音视频 123；作者：小林"),
+        (placeholder_only, None),
+    ]:
+        pipeline.process(manifest, workdir, workdir.parent / "artifacts")
+        argv = whisper_argv(work_root)
+        expected = {
+            "audio": str(workdir / "audio.wav"),
+            "model": "small",
+            "download_root": str(work_root / ".media" / "tools" / "faster-whisper"),
+        }
+        if prompt:
+            assert argv[-4:] == ["--language", "zh", "--initial-prompt", prompt]
+            expected.update(language="zh", initial_prompt=prompt)
+        else:
+            assert "--language" not in argv and "--initial-prompt" not in argv
+        whisper_received.clear()
+        monkeypatch.setattr(sys, "argv", argv)
+        whisper_runner.main()
+        assert whisper_received == expected
+
+
+def test_cr02_adapter_fallbacks(monkeypatch, work_root):
+    from omr.adapters import bilibili, douyin, xiaohongshu
+    from omr.model import OMRError
+    from test_douyin import _gallery_html
+
+    item = {"aweme_id": "123", "images": [{"url_list": ["https://example.invalid/image"]}]}
+    monkeypatch.setattr(douyin, "_direct_html", lambda *_a, **_k: _gallery_html(item, "123"))
+    gallery = douyin.fetch("https://www.douyin.com/note/123", work_root)
+    assert gallery.title == "抖音图文 123"
+    assert gallery.title_is_placeholder and context(gallery) == (None, None)
+
+    def unavailable(*_args, **_kwargs):
+        raise OMRError("unavailable")
+
+    monkeypatch.setattr(douyin, "_direct_html", lambda *_a, **_k: "")
+    monkeypatch.setattr(douyin.browser_session, "anonymous_cookie_jar", unavailable)
+    monkeypatch.setattr(bilibili, "_get_json", unavailable)
+    monkeypatch.setattr(xiaohongshu, "fetch_text", unavailable)
+    monkeypatch.setattr(xiaohongshu.browser_session, "render_state", unavailable)
+    note_id = "65abcdef0123456789abcdef"
+    xhs_url = f"https://www.xiaohongshu.com/explore/{note_id}"
+    for adapter, url, title in [
+        (douyin, "https://www.douyin.com/video/123", "抖音视频 123"),
+        (bilibili, "https://www.bilibili.com/video/BV1abcdefghj", "B站视频 BV1abcdefghj"),
+        (xiaohongshu, xhs_url, f"小红书笔记 {note_id}"),
+    ]:
+        fallback = adapter.fetch(url, work_root, probe_only=True)
+        assert fallback.title == title
+        assert fallback.title_is_placeholder and context(fallback) == (None, None)
+
+    note = {"type": "video"}
+    monkeypatch.setattr(
+        xiaohongshu.browser_session, "render_state", lambda *_a, **_k: {note_id: note}
+    )
+    generated = xiaohongshu.fetch(xhs_url, work_root)
+    note["desc"] = f"小红书笔记 {note_id}\n中文第二行"
+    real = xiaohongshu.fetch(xhs_url, work_root)
+    assert generated.title == real.title == f"小红书笔记 {note_id}"
+    assert generated.title_is_placeholder and context(generated) == (None, None)
+    assert not real.title_is_placeholder
+    assert context(real) == ("zh", f"标题：小红书笔记 {note_id}")
+
+
+def test_cr02_context_limit():
+    m = ContentManifest("douyin", "u", "u", "video", "a" * 250, "小林")
+    assert context(m) == ("zh", ("标题：" + "a" * 250)[:240])
+
+
+def whisper_argv(work_root):
+    # The fake logs shell-spaced arguments, with the free-form prompt last.
+    logged = [line for line in calls(work_root) if line.startswith("whisper ")][-1]
+    prefix, separator, prompt = logged.partition(" --initial-prompt ")
+    return shlex.split(prefix) + ([separator.strip(), prompt] if separator else [])
+
+
+@pytest.mark.parametrize(
+    "title,author,verify_audio,prompt",
+    [
+        ("World News", "ABC", False, None),
+        ("  ", "", False, None),
+        (" AI\t课程 ", " ABC ", False, "标题：AI 课程；作者：ABC"),
+        ("World News", "ABC", True, None),
+    ],
+)
+def test_cr02_model_options(
+    work_root, monkeypatch, whisper_received, title, author, verify_audio, prompt
+):
+    data = dict(ASR_FIXTURE, title=title, author=author)
+    extra_args = []
+    expected_model = "small"
+    if verify_audio:
+        data["subtitle_tracks"] = [
+            {"language": "en", "kind": "manual",
+             "cues": [{"start": 0.0, "end": 10.0, "text": "World News"}]}
+        ]
+        extra_args = ["--verify-audio", "--whisper-model", "base"]
+        expected_model = "base"
+    expected_context = ("zh", prompt) if prompt else (None, None)
+    fixture = write_fixture(work_root, "language.json", data)
+    out = work_root / "out.md"
+    result = run_entry(data["original_url"], out, work_root, fixture, extra_args)
+    assert result.returncode == 0, result.stderr
+    if verify_audio:
+        assert "人工字幕 + 原音核验（ASR）" in out.read_text()
+    argv = whisper_argv(work_root)
+    monkeypatch.setattr(sys, "argv", argv)
+    whisper_runner.main()
+    if prompt:
+        assert argv[-4:] == ["--language", "zh", "--initial-prompt", prompt]
+        assert whisper_received["language"] == "zh"
+        assert whisper_received["initial_prompt"] == prompt
+    else:
+        assert "--language" not in argv and "--initial-prompt" not in argv
+        assert "language" not in whisper_received and "initial_prompt" not in whisper_received
+    assert context(ContentManifest.from_dict(data)) == expected_context
+    assert whisper_received["model"] == expected_model
+    assert whisper_received["download_root"] == str(work_root / ".media" / "tools" / "faster-whisper")
+
+
+@pytest.mark.parametrize(
+    ("times", "reason"),
+    [
+        ({"start": 10, "end": 2}, "结束时间早于开始时间"),
+        ({"start": 2, "end": -1}, "不能为负数"),
+        ({"start": -1, "end": 3}, "不能为负数"),
+        ({"start": 2, "end": 2}, "起止时间相同"),
+        ({"start": 0, "end": 3}, "开始时间早于上一段"),
+        ({"end": 3}, "缺少 start"),
+        ({"start": 2}, "缺少 end"),
+        ({"start": True, "end": 3}, "start.*布尔值"),
+        ({"start": 2, "end": False}, "end.*布尔值"),
+        ({"start": "二", "end": 3}, "start.*数字"),
+        ({"start": 2, "end": None}, "end.*数字"),
+        ({"start": 2, "end": 10**400}, "end.*溢出"),
+        ({"start": float("nan"), "end": 3}, "start.*有限"),
+        ({"start": 2, "end": float("inf")}, "end.*有限"),
+        ({"start": float("-inf"), "end": 3}, "start.*有限"),
+    ],
+)
+def test_cr03_invalid(times, reason):
+    first = dict(start=1, end=3, text="甲")
+    with pytest.raises(OMRError, match="第 2 段.*" + reason) as exc:
+        track_from_asr_segments([first, dict(times, text="乙")])
+    assert exc.value.exit_code == 1
+
+
+def test_cr03_positions():
+    rows = [dict(start=0, end=4, text="甲"), dict(text="  "),
+            dict(start=3, end=2, text="乙")]
+    with pytest.raises(OMRError, match="第 3 段"):
+        track_from_asr_segments(rows)
+    rows[2]["end"] = "8"
+    rows.extend([dict(start="3", end="5.5", text="丙"), dict(text=42),
+                 dict(start=900, end=901, text="丁")])
+    cues = track_from_asr_segments(rows).cues
+    assert [(c.start, c.end, c.text) for c in cues] == [
+        (0, 4, "甲"), (3, 8, "乙"), (3, 5.5, "丙"), (900, 901, "丁"),
+    ]
+
+
+@pytest.mark.parametrize("verify", [False, True], ids=["primary", "verify"])
+@pytest.mark.parametrize("outcome", ["damaged", "valid", "empty"])
+def test_cr03_delivery(monkeypatch, work_root, verify, outcome):
+    rows = [dict(start=0, end=4, text="甲"), dict(text="  "),
+            dict(start=3, end={"damaged": 2, "valid": "8", "empty": None}[outcome], text="乙")]
+    if outcome == "empty":
+        rows = [dict(text="  "), dict(text=None)]
+    script = FAKE_WHISPER.split("cat <<'JSON'")[0]
+    script += "cat <<'JSON'\n" + json.dumps(rows, ensure_ascii=False) + "\nJSON\n"
+    monkeypatch.setattr(sys.modules[__name__], "FAKE_WHISPER", script)
+    fixture = (
+        str(FIXTURES / "bilibili_subtitle.json")
+        if verify else write_fixture(work_root, "asr.json", ASR_FIXTURE)
+    )
+    url = (
+        "https://www.bilibili.com/video/BV1sample00"
+        if verify else ASR_FIXTURE["original_url"]
+    )
+    args = ["--verify-audio"] if verify else []
+    if outcome == "damaged":
+        args.append("--keep-media")
+    out = work_root / "out.md"
+    if outcome == "damaged":
+        prior = run_entry(
+            "https://www.bilibili.com/video/BV1sample00", out, work_root,
+            fixture=str(FIXTURES / "bilibili_subtitle.json"), fakes=False,
+        )
+        assert prior.returncode == 0, prior.stderr
+        prior_evidence = Path(json.loads(prior.stdout)["run_dir"]) / "evidence"
+        prior_files = {p: p.read_bytes() for p in prior_evidence.rglob("*") if p.is_file()}
+        assert prior_evidence / "index.json" in prior_files
+        before = out.read_bytes()
+
+    result = run_entry(url, out, work_root, fixture=fixture, extra_args=args)
+    frame_calls = [c for c in calls(work_root) if " -frames:v " in c]
+    if outcome == "damaged":
+        assert result.returncode == 1
+        error = json.loads(result.stderr)
+        run = Path(error["run_dir"])
+        assert error["stage"] == "processing"
+        assert "第 3 段" in error["error"]
+        assert out.read_bytes() == before
+        assert {p: p.read_bytes() for p in prior_evidence.rglob("*") if p.is_file()} == prior_files
+        manifest = json.loads((run / "manifest.json").read_text())
+        assert manifest["status"] == "error"
+        assert manifest["stage"] == error["stage"]
+        assert manifest["error"] == error["error"]
+        assert not (run / "review/input.json").exists()
+        assert not (run / "evidence/index.json").exists()
+        assert (run / "artifacts/source.mp4").read_bytes() == b"media"
+        assert not frame_calls
+        return
+
+    assert result.returncode == 0, result.stderr
+    payload = json.loads(result.stdout)
+    run = Path(payload["run_dir"])
+    text = out.read_text(encoding="utf-8")
+    review_input = run / "review/input.json"
+    assert (run / "evidence/index.json").is_file()
+    if verify:
+        assert "## 原始字幕\n\n第一句固定样本字幕。第二句固定样本字幕。\n\n" in text
+        if outcome == "valid":
+            assert text.count("## 原始字幕") == 1
+            assert text.index("第一句固定样本字幕。") < text.index("## 语音转写（ASR）（asr）")
+            assert "- [00:00:03 → 00:00:08] 乙" in text
+        else:
+            assert "原音核验无结果" in text
+    elif outcome == "valid":
+        assert "## 原始字幕\n\n甲乙\n\n" in text
+        cues = json.loads(review_input.read_text())["cues"]
+        assert [(c["id"], c["start"], c["end"], c["original_text"], len(c["frames"])) for c in cues] == [
+            (1, 0, 4, "甲", 1), (2, 3, 8, "乙", 3),
+        ]
+        positions = {"0001-p50": "2.000", "0002-p25": "4.250",
+                     "0002-p50": "5.500", "0002-p75": "6.750"}
+        assert [Path(f).stem for f in cues[0]["frames"]] == ["cue-0001-p50"]
+        assert [Path(f).stem for f in cues[1]["frames"]] == [
+            "cue-0002-p25", "cue-0002-p50", "cue-0002-p75",
+        ]
+        for frame in [f for c in cues for f in c["frames"]]:
+            assert (run / frame).read_bytes() == b"media"
+            timestamp = positions[Path(frame).stem.removeprefix("cue-")]
+            assert any(f" -ss {timestamp} " in call and call.endswith(str(run / frame))
+                       for call in frame_calls)
+        assert payload["review_required"] is True
+        return
+    else:
+        assert "未获得文字（转写无结果）" in text
+        assert "## 原始字幕" not in text
+    assert payload["review_status"] == "not_required"
+    assert not review_input.exists()
+    assert not frame_calls

@@ -11,11 +11,12 @@ import os
 import shutil
 import subprocess
 import sys
+from http.client import HTTPException
 from pathlib import Path
 from urllib.request import Request, urlopen
 
 from .model import OMRError
-from .platform_http import UA_DESKTOP, last_error_line
+from .platform_http import UA_DESKTOP, check_complete_response, last_error_line
 
 WHISPER_RUNNER = Path(__file__).resolve().parent / "whisper_runner.py"
 
@@ -29,7 +30,8 @@ def download_direct(url, dest, referer=None):
     try:
         with urlopen(req, timeout=120) as resp, open(dest, "wb") as f:
             shutil.copyfileobj(resp, f)
-    except OSError as exc:
+            check_complete_response(resp, f.tell())
+    except (OSError, HTTPException) as exc:
         raise OMRError(f"媒体直连下载失败：{exc}")
     if not dest.exists() or dest.stat().st_size == 0:
         raise OMRError("媒体直连下载失败：未产出媒体文件。")
@@ -52,6 +54,7 @@ def download_image(url, dest):
     try:
         with urlopen(url, timeout=30) as resp, open(dest, "wb") as f:
             f.write(resp.read())
+            check_complete_response(resp, f.tell())
     except (OSError, ValueError) as exc:
         raise OMRError(f"图片下载失败：{exc}", exit_code=4) from None
     if not dest.exists() or dest.stat().st_size == 0:

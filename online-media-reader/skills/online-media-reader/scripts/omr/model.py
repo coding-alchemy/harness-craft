@@ -155,6 +155,7 @@ class ContentManifest:
     # 匿名会话 Cookie 文件（位于临时工作目录，用后随目录清理）
     cookie_file: Optional[str] = None
     media_sources: MediaSources = field(default_factory=MediaSources)
+    title_is_placeholder: bool = False
 
     @classmethod
     def from_dict(cls, data):

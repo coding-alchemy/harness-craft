@@ -11,6 +11,7 @@ import subprocess
 import sys
 import textwrap
 from pathlib import Path
+from unittest.mock import Mock
 
 import pytest
 
@@ -174,7 +175,7 @@ def test_ssr_image_list_maps_to_ordered_image_items(monkeypatch, work_root):
         + "</script>"
     )
     monkeypatch.setattr(
-        xhs_adapter, "fetch_text", lambda _url, timeout=30: html
+        xhs_adapter, "fetch_text", lambda _url, timeout=30, **_kwargs: html
     )
     monkeypatch.setattr(
         xhs_adapter.browser_session,
@@ -213,7 +214,7 @@ def test_image_gallery_without_images_is_reported_as_extraction_failure(
         + "</script>"
     )
     monkeypatch.setattr(
-        xhs_adapter, "fetch_text", lambda _url, timeout=30: html
+        xhs_adapter, "fetch_text", lambda _url, timeout=30, **_kwargs: html
     )
 
     with pytest.raises(OMRError, match="未返回图片"):
@@ -230,7 +231,7 @@ def test_entry_does_not_render_after_restriction(monkeypatch, work_root):
     monkeypatch.setattr(
         xhs_adapter,
         "fetch_text",
-        lambda url, timeout=30: "<html><body>访问验证</body></html>",
+        lambda url, timeout=30, **_kwargs: "<html><body>访问验证</body></html>",
     )
 
     def unexpected_render(*args):
@@ -301,7 +302,7 @@ def test_probe_only_browser_fallback_uses_remaining_30_second_budget(
     monkeypatch.setattr(
         xhs_adapter,
         "fetch_text",
-        lambda _url, timeout: (_ for _ in ()).throw(
+        lambda _url, timeout, **_kwargs: (_ for _ in ()).throw(
             OMRError("SSR 空壳", exit_code=4)
         ),
     )
@@ -448,3 +449,389 @@ def test_ocr_runner_uses_run_workdir_and_local_model_cache(work_root):
     assert result.returncode == 0, result.stderr
     assert "识别文本" in out.read_text(encoding="utf-8")
     assert list(temp_root.iterdir()) == []
+
+
+@pytest.fixture(params=["ssr-old", "browser-old", "ssr-new", "browser-new", "ssr-both", "browser-both"])
+def cr05_note(request, monkeypatch):
+    note_id = "65abcdef0123456789abcdef"
+    url = f"https://www.xiaohongshu.com/explore/{note_id}"
+
+    transport, layout = request.param.split("-")
+
+    def install(note, expected_projection=None, *, malformed_neighbor=False,
+                old_note=None, mobile_fields=None, restriction="", mobile_note_id=note_id):
+        state = {}
+        if layout != "new":
+            state["note"] = {"noteDetailMap": {note_id: {
+                "note": note if old_note is None else old_note,
+            }}}
+        if malformed_neighbor and "note" in state:
+            state["note"]["noteDetailMap"]["unrelated"] = {
+                "note": {"imageList": "malformed"}
+            }
+        if layout != "old":
+            mobile_note = {"noteId": mobile_note_id, **note}
+            state["noteData"] = {
+                "data": {"noteData": mobile_note},
+                **(mobile_fields or {}),
+            }
+
+        def render(_url, extract_expr, timeout_ms):
+            projected = page.evaluate(extract_expr)
+            if projected:
+                selected = projected.get(note_id) or (
+                    projected.get("__noteData", {}).get("data", {}).get("noteData", {})
+                )
+                if "imageUrls" in selected:
+                    assert selected["imageUrls"] == expected_projection
+            return projected
+
+        if transport == "browser":
+            page.set_content(f"<p>{restriction}</p>")
+            page.evaluate("s => { window.__INITIAL_STATE__ = s }", state)
+            html = "<html></html>"
+            monkeypatch.setattr(xhs_adapter.browser_session, "render_state", render)
+        else:
+            monkeypatch.setattr(
+                xhs_adapter.browser_session, "render_state", lambda *_args, **_kwargs: None
+            )
+            html = f"{restriction}<script>window.__INITIAL_STATE__ = {json.dumps(state)}</script>"
+        monkeypatch.setattr(xhs_adapter, "fetch_text", lambda _url, timeout, **_kwargs: html)
+        return url
+
+    if transport == "browser":
+        from playwright.sync_api import sync_playwright
+
+        with sync_playwright() as playwright:
+            with playwright.chromium.launch() as browser:
+                page = browser.new_page()
+                yield install
+    else:
+        yield install
+
+
+@pytest.mark.parametrize(
+    "image_fields, projected, message",
+    [
+        ({"imageList": [{"url": "A"}, None, {"url": "C"}]}, ["A", None, "C"], "第 2 张"),
+        ({"imageList": [{"url": "A"}, {"infoList": [None]}]}, ["A", None], "第 2 张"),
+        ({"imageList": [{"url": " ", "infoList": [{"url": " "}]}]}, [None], "第 1 张"),
+        ({"imageList": "ABC"}, None, "未返回图片"),
+        ({}, None, "未返回图片"),
+    ],
+)
+def test_cr05_positions(cr05_note, work_root, image_fields, projected, message):
+    url = cr05_note({"type": "normal", **image_fields}, projected)
+    for probe_only in (False, True):
+        with pytest.raises(OMRError, match=message) as error:
+            xhs_adapter.fetch(url, work_root, probe_only=probe_only)
+        assert error.value.exit_code == 4
+
+
+@pytest.fixture
+def cr05_read(monkeypatch, work_root, capsys):
+    import read
+    from test_video_pipeline import make_fakes
+
+    monkeypatch.chdir(work_root)
+    monkeypatch.delenv("OMR_FIXTURE", raising=False)
+    bindir = make_fakes(work_root)
+    monkeypatch.setenv("PATH", str(bindir), prepend=os.pathsep)
+    monkeypatch.setenv("OMR_WHISPER_BIN", str(bindir / "fake-whisper"))
+    monkeypatch.setenv("OMR_OCR_BIN", str(bindir / "fake-ocr"))
+    monkeypatch.setenv("OMR_CALLLOG", str(work_root / "calls.log"))
+
+    def run(url, *args):
+        result = read.main([url, *args])
+        output = capsys.readouterr()
+        assert result == 0, output.err
+        return Path(json.loads(output.out)["run_dir"])
+
+    return run
+
+
+@pytest.mark.parametrize("covers", [[{"url": "cover"}], [None], "cover"])
+def test_cr05_cover(cr05_note, cr05_read, work_root, covers):
+    url = cr05_note({"type": "video", "imageList": covers}, None)
+    video = xhs_adapter.fetch(url, work_root)
+    assert video.content_type == "video" and video.image_items == []
+
+    run_dir = cr05_read(url)
+    body = (run_dir / "content.md").read_text(encoding="utf-8")
+    assert "图片 OCR" not in body and "未识别到文字" not in body
+    evidence = run_dir / "evidence"
+    assert not (evidence / "ocr-snapshot.json").exists()
+    index = json.loads((evidence / "index.json").read_text(encoding="utf-8"))
+    assert all(entry["kind"] != "ocr" for entry in index["entries"])
+    assert not any(call.startswith("ocr") for call in calls(work_root))
+
+
+def test_cr05_empty_image(cr05_note, cr05_read, work_root):
+    addresses = []
+    for number, content in enumerate(("A", "\n", "C"), start=1):
+        image = work_root / f"img{number}.txt"
+        image.write_text(content, encoding="utf-8")
+        addresses.append(image.as_uri())
+    url = cr05_note({"type": "normal", "imageList": [
+        {"url": addresses[0]},
+        {"url": addresses[1], "infoList": [{"url": " "}]},
+        {"url": addresses[2]},
+    ]}, addresses, malformed_neighbor=True)
+    gallery = xhs_adapter.fetch(url, work_root)
+    assert [(image.index, image.url) for image in gallery.image_items] == list(
+        enumerate(addresses, start=1)
+    )
+
+    run_dir = cr05_read(url)
+    evidence = run_dir / "evidence"
+    snapshot = json.loads((evidence / "ocr-snapshot.json").read_text(encoding="utf-8"))
+    assert [(img["index"], img["ocr_text"]) for img in snapshot["images"]] == [
+        (1, "A"), (2, ""), (3, "C")
+    ]
+    index = json.loads((evidence / "index.json").read_text(encoding="utf-8"))
+    assert [entry["image_index"] for entry in index["entries"]] == [1, 2, 3]
+    assert [(evidence / "images" / f"{i:03}.txt").read_text(encoding="utf-8")
+            for i in (1, 2, 3)] == ["A", "\n", "C"]
+    body = (run_dir / "content.md").read_text(encoding="utf-8")
+    assert body.index("第 1 张") < body.index("第 2 张") < body.index("第 3 张")
+    assert "未识别到文字" in body
+
+
+@pytest.mark.parametrize(
+    "preferred, expected",
+    [("\u0085", "fallback"), ("\ufeff", "\ufeff")],
+)
+def test_cr05_url_whitespace(cr05_note, work_root, preferred, expected):
+    url = cr05_note({"type": "normal", "imageList": [
+        {"url": "fallback", "infoList": [{"url": preferred}]},
+    ]}, [expected])
+    manifest = xhs_adapter.fetch(url, work_root)
+    assert [image.url for image in manifest.image_items] == [expected]
+
+
+def test_cr05_missing_image_entry(cr05_note, monkeypatch, work_root, capsys):
+    url = cr05_note({"type": "normal", "imageList": [
+        {"url": "A"}, None, {"url": "C"},
+    ]}, ["A", None, "C"])
+    assert_cr05_fetch_failure(url, "第 2 张", monkeypatch, work_root, capsys)
+
+
+def assert_cr05_fetch_failure(url, message, monkeypatch, work_root, capsys):
+    import read
+
+    monkeypatch.chdir(work_root)
+    monkeypatch.delenv("OMR_FIXTURE", raising=False)
+
+    def unexpected_process(*args, **kwargs):
+        pytest.fail("取数失败不得进入媒体处理")
+
+    monkeypatch.setattr(read, "process", unexpected_process)
+    media_root = work_root / ".media"
+    prior_evidence = media_root / "prior-run" / "evidence"
+    prior_evidence.mkdir(parents=True)
+    old_index = prior_evidence / "index.json"
+    old_index.write_bytes(b'{"entries":[]}')
+    output = work_root / "reading.md"
+    output.write_bytes(b"Previous reading\n")
+
+    for probe_only in (True, False):
+        args = [url, "--output", str(output)]
+        if probe_only:
+            args.append("--probe-only")
+        result = read.main(args)
+        captured = capsys.readouterr()
+        assert result == 4, captured
+        assert captured.out == ""
+        error = json.loads(captured.err)
+        assert error["status"] == "error"
+        assert message in error["error"]
+        if probe_only:
+            assert error["stage"] == "probing"
+            assert error["run_dir"] is None
+            assert list(media_root.iterdir()) == [prior_evidence.parent]
+        else:
+            assert error["stage"] == "fetching"
+            run_dir = Path(error["run_dir"])
+            manifest = json.loads((run_dir / "manifest.json").read_text())
+            assert (manifest["status"], manifest["stage"], manifest["error"]) == (
+                "error", "fetching", error["error"]
+            )
+            assert not (run_dir / "content.md").exists()
+            assert not (run_dir / "evidence").exists()
+        assert output.read_bytes() == b"Previous reading\n"
+        assert old_index.read_bytes() == b'{"entries":[]}'
+        assert not list(work_root.rglob("cookies.txt"))
+
+
+@pytest.mark.parametrize("cr05_note", ["ssr-new"], indirect=True)
+def test_cr05_id_mismatch_survives_probe_deadline(cr05_note, monkeypatch, work_root, capsys):
+    url = cr05_note({"type": "normal", "imageList": [{"url": "image"}]},
+                    ["image"], mobile_note_id="different")
+    remaining = Mock(side_effect=[30, xhs_adapter.ProbeDeadlineExceeded("预算已耗尽")])
+    render = Mock(side_effect=OMRError("浏览器超时", exit_code=4))
+    monkeypatch.setattr(xhs_adapter.SubtitleProbeBudget, "remaining", remaining)
+    monkeypatch.setattr(xhs_adapter.browser_session, "render_state", render)
+
+    assert_cr05_fetch_failure(url, "笔记 ID 不匹配", monkeypatch, work_root, capsys)
+    assert remaining.call_count == 2
+    render.assert_called_once()
+
+
+@pytest.mark.parametrize("cr05_note", ["ssr-both", "browser-both"], indirect=True)
+@pytest.mark.parametrize(
+    "case",
+    ["old", "new", "wrong_id", "has_error", "unknown_type", "malformed", "restricted"],
+)
+def test_cr05_supplement_selection(cr05_note, case, monkeypatch, work_root, capsys):
+    old = {"type": "normal", "title": "旧标题", "imageList": [{"url": "old"}]}
+    new = {
+        "type": "live" if case == "unknown_type" else "normal",
+        "desc": "真实描述首行\n后续描述",
+        "user": {"nickName": "新结构作者"},
+        "imageList": [{"url": "new"}],
+    }
+    url = cr05_note(
+        new, ["old" if case == "old" else "new"],
+        old_note=old if case in ("old", "restricted") else {},
+        mobile_note_id="different" if case == "wrong_id" else "65abcdef0123456789abcdef",
+        mobile_fields={"hasError": True} if case == "has_error"
+        else {"data": []} if case == "malformed" else None,
+        restriction="扫码登录" if case == "restricted" else "",
+    )
+    messages = {
+        "wrong_id": "笔记 ID 不匹配",
+        "has_error": "页面标记笔记数据错误",
+        "unknown_type": "无法识别笔记类型",
+        "malformed": "未返回笔记信息",
+        "restricted": "扫码登录",
+    }
+    if case in messages:
+        assert_cr05_fetch_failure(url, messages[case], monkeypatch, work_root, capsys)
+        return
+
+    for probe_only in (False, True):
+        manifest = xhs_adapter.fetch(url, work_root, probe_only=probe_only)
+        assert manifest.content_type == "image_gallery"
+        assert [image.url for image in manifest.image_items] == [case]
+        assert manifest.title == ("旧标题" if case == "old" else "真实描述首行")
+        assert manifest.author == ("" if case == "old" else "新结构作者")
+        assert not manifest.title_is_placeholder
+
+
+@pytest.mark.parametrize("cr05_note", ["ssr-new"], indirect=True)
+@pytest.mark.parametrize("keep", [False, True], ids=["first", "keep-copy"])
+@pytest.mark.parametrize("status, wire, reason", [
+    (200, b"Content-Length: 4\r\n\r\nab", "响应读取中断"),
+    (206, b"Content-Range: bytes 0-1/4\r\nContent-Length: 2\r\n\r\nab", "资源不完整"),
+])
+def test_cr05_short_media(cr05_note, monkeypatch, work_root, capsys, keep, status, wire, reason):
+    import read
+    from omr import media
+    from test_subtitle_probe import http_response
+
+    monkeypatch.chdir(work_root)
+    monkeypatch.delenv("OMR_FIXTURE", raising=False)
+    stream = {
+        "format": "mp4", "videoCodec": "h264", "audioCodec": "aac", "audioChannels": 2,
+        "masterUrl": "https://sns-v28.rednotecdn.com/video/main.mp4",
+    }
+    url = cr05_note({"type": "video", "video": {"media": {"stream": {"h264": [stream]}}}})
+    responses = [http_response(wire, status)]
+    if keep:
+        responses.insert(0, http_response(b"Content-Range: bytes 0-3/4\r\n\r\nabcd", 206))
+    download = Mock(side_effect=responses)
+    monkeypatch.setattr(media, "urlopen", download)
+    monkeypatch.setattr(media, "extract_audio", lambda *_: pytest.fail("不应处理残缺媒体"))
+    output = work_root / "reading.md"
+    output.write_text("旧稿")
+    args = [url, "--output", str(output)] + (["--keep-media"] if keep else [])
+    assert read.main(args) == 1
+    error = json.loads(capsys.readouterr().err)
+    assert error["stage"] == "processing" and reason in error["error"]
+    run = Path(error["run_dir"])
+    assert download.call_count == len(responses)
+    assert output.read_text() == "旧稿"
+    assert not (run / "evidence/index.json").exists()
+    assert not (run / "artifacts/source.mp4").exists()
+
+
+@pytest.mark.parametrize("cr05_note", ["ssr-new", "browser-new"], indirect=True)
+@pytest.mark.parametrize("case", ["master", "backup", "keep", "fallback", "group_order"])
+def test_cr05_supplement_video(cr05_note, case, cr05_read, monkeypatch, work_root, capsys):
+    from io import BytesIO
+
+    import read
+    from omr import media
+
+    master = "http://sns-v28.rednotecdn.com/video/main.mp4?sample=one%2Btwo&other=3"
+    backup = "http://sns-v29.rednotecdn.com/video/backup.mp4?sample=three"
+    ineligible = "https://rednotecdn.com.example.org/video/wrong.mp4"
+    malformed = "http://sns-v28..rednotecdn.com/video/main.mp4"
+    expected = (backup if case in ("backup", "group_order") else master).replace(
+        "http:", "https:", 1
+    )
+    video = {
+        "type": "video",
+        "desc": "视频真实描述\n后续描述",
+        "user": {"nickName": "视频作者"},
+        "imageList": [{"url": "cover"}],
+        "video": {"media": {"stream": {"h264": [
+            {
+                "format": "mp4", "videoCodec": "h264",
+                "masterUrl": "https://sns-v28.rednotecdn.com/video/silent.mp4",
+            },
+            {
+                "format": "mp4", "videoCodec": "h264", "audioCodec": "aac",
+                "audioChannels": 2,
+                "masterUrl": {"backup": malformed, "fallback": ineligible}.get(case, master),
+                "backupUrls": [
+                    "file:///tmp/local.mp4", ineligible,
+                    backup if case != "fallback" else ineligible,
+                ],
+            },
+        ]}}},
+    }
+    if case == "group_order":
+        groups = video["video"]["media"]["stream"]
+        video["video"]["media"]["stream"] = {"h265": [{
+            "format": "mp4", "videoCodec": "h265", "audioCodec": "aac",
+            "audioChannels": 2, "masterUrl": backup,
+        }], **groups}
+    url = cr05_note(video)
+    requests = []
+
+    def open_media(request, timeout):
+        requests.append((request.full_url, request.get_header("Referer")))
+        assert case != "fallback" and request.full_url == expected
+        return BytesIO(b"controlled-muxed-media")
+
+    monkeypatch.setattr(media, "urlopen", open_media)
+    assert read.main([url, "--probe-only"]) == 0
+    probe = json.loads(capsys.readouterr().out)
+    assert probe["decision"] == "use_asr"
+    assert probe["status"] == "absent" and probe["reason"] and probe["elapsed_ms"] >= 0
+    assert requests == calls(work_root) == []
+    assert not (work_root / ".media").exists()
+
+    extra_args = ("--keep-media",) if case == "keep" else ()
+    run_dir = cr05_read(url, *extra_args)
+    body = (run_dir / "content.md").read_text()
+    assert "视频真实描述" in body and "视频作者" in body and "转写第一句" in body
+    assert "图片 OCR" not in body
+    assert not (run_dir / "evidence" / "ocr-snapshot.json").exists()
+    index = json.loads((run_dir / "evidence" / "index.json").read_text())
+    assert all(entry["kind"] != "ocr" for entry in index["entries"])
+    assert (run_dir / "review" / "input.json").is_file()
+    assert not (run_dir / "work").exists()
+    command_log = calls(work_root)
+    assert sum(call.startswith("whisper ") for call in command_log) == 1
+    assert any(call.startswith("ffmpeg ") and "source.m4a -vn " in call for call in command_log)
+    assert any("-frames:v" in call and ("source.mp4" if case == "keep" else "source.m4a") in call
+               for call in command_log)
+    assert not any(call.startswith("ocr ") for call in command_log)
+    assert sum(call.startswith("yt-dlp ") for call in command_log) == (case == "fallback")
+    assert requests == [(expected, "https://www.xiaohongshu.com/")] * {
+        "fallback": 0, "keep": 2,
+    }.get(case, 1)
+    if case == "keep":
+        assert (run_dir / "artifacts" / "source.mp4").read_bytes() == b"controlled-muxed-media"
