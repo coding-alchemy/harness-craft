@@ -1,6 +1,7 @@
 # -*- coding: utf-8 -*-
 """默认 .media 运行目录、结构化交付、失败诊断和输出原子性。"""
 
+import hashlib
 import json
 import os
 import re
@@ -68,6 +69,10 @@ def test_default_run_delivers_content_and_manifest_under_media(work_root):
         "stage": "complete",
         "processing_path": "人工字幕",
         "evidence_path": "evidence/index.json",
+        "assembly_evidence": {
+            path: hashlib.sha256((run_dir / path).read_bytes()).hexdigest()
+            for path in ("evidence/index.json", "evidence/subtitle-cues.json")
+        },
         "review_status": "not_required",
         "result_path": str(result_path),
         "artifact_paths": [],

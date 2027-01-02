@@ -8,9 +8,11 @@
 import json
 import importlib.util
 import os
+import re
 import shutil
 import subprocess
 import sys
+from email.policy import HTTP
 from http.client import HTTPException
 from pathlib import Path
 from urllib.request import Request, urlopen
@@ -21,7 +23,7 @@ from .platform_http import UA_DESKTOP, check_complete_response, last_error_line
 WHISPER_RUNNER = Path(__file__).resolve().parent / "whisper_runner.py"
 
 
-def download_direct(url, dest, referer=None):
+def download_direct(url, dest, referer=None, *, require_complete=False):
     """直连下载经页面验证的媒体地址（平台 CDN 通常不拦截普通客户端）。"""
     headers = {"User-Agent": UA_DESKTOP}
     if referer:
@@ -30,7 +32,28 @@ def download_direct(url, dest, referer=None):
     try:
         with urlopen(req, timeout=120) as resp, open(dest, "wb") as f:
             shutil.copyfileobj(resp, f)
-            check_complete_response(resp, f.tell())
+            size = f.tell()
+            if require_complete:
+                # HTTPResponse 只按首个长度划界，合并长度可能被当作未知长度。
+                if any(
+                    not re.fullmatch(rf"0*{size}", value.strip(" \t"))
+                    for header in resp.headers.get_all("Content-Length", [])
+                    for value in header.split(",")
+                ):
+                    reason = "HTTP 206 资源不完整" if resp.status == 206 else "HTTP 响应体不完整"
+                    raise OMRError(f"媒体直连下载失败：{reason}。")
+            check_complete_response(resp, size)
+            if require_complete and (resp.status == 206 or resp.headers.get_all("Content-Range")):
+                content_types = resp.headers.get_all("Content-Type", [])
+                content_type = (
+                    HTTP.header_fetch_parse("Content-Type", content_types[0])
+                    if len(content_types) == 1 else None
+                )
+                if len(content_types) > 1 or (
+                    content_type is not None
+                    and (content_type.defects or content_type.content_type == "multipart/byteranges")
+                ):
+                    raise OMRError(f"媒体直连下载失败：HTTP {resp.status} 资源不完整。")
     except (OSError, HTTPException) as exc:
         raise OMRError(f"媒体直连下载失败：{exc}")
     if not dest.exists() or dest.stat().st_size == 0:
@@ -106,13 +129,28 @@ def download_media(url, dest, mode, cookies=None):
         cleanup_download_parts(dest)
 
 
-def extract_audio(media_path, audio_path):
+def extract_audio(media_path, audio_path, *, require_complete=False):
     """用 ffmpeg 从媒体提取单声道音频。"""
     require_binary("ffmpeg", "提取音频")
+    argv = ["ffmpeg", "-y"]
+    env = None
+    if require_complete:
+        argv += ["-nostdin", "-hide_banner", "-nostats", "-loglevel", "level+error"]
+        # 固定机器读取的日志格式，即使调用进程强制彩色输出。
+        env = {**os.environ, "AV_LOG_FORCE_NOCOLOR": "1"}
     result = subprocess.run(
-        ["ffmpeg", "-y", "-i", str(media_path), "-vn", "-ac", "1", str(audio_path)],
-        capture_output=True, text=True,
+        [*argv, "-i", str(media_path), "-vn", "-ac", "1", str(audio_path)],
+        capture_output=True, text=True, env=env,
     )
+    if require_complete:
+        # 某些解复用错误仍返回 0，使用 FFmpeg 标记的错误级诊断。
+        errors = [
+            line for line in result.stderr.splitlines()
+            if re.match(r"^(?:\[[^\]]+\] )?\[(?:error|fatal|panic)\] ", line)
+        ]
+        if errors or result.returncode:
+            detail = last_error_line("\n".join(errors) or result.stderr)
+            raise OMRError(f"ffmpeg 音频提取失败：{detail}")
     if (
         result.returncode != 0
         or not audio_path.exists()

@@ -10,10 +10,42 @@ import tempfile
 from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
+from stat import S_ISREG
 from typing import Optional
 from urllib.parse import parse_qs, urlparse
 
 from .model import OMRError, ReviewState, WorkspaceFinalizationError
+from .render import source_preamble
+
+INDEX = "evidence/index.json"
+REVIEW_INPUT = "review/input.json"
+SUBTITLE_SNAPSHOT = "evidence/subtitle-cues.json"
+ASSEMBLY_EVIDENCE = "assembly_evidence"
+_UNBOUND = object()
+
+
+def identity(info):
+    return [info.st_dev, info.st_ino]
+
+
+def regular_file(path):
+    info = path.lstat()
+    if not S_ISREG(info.st_mode):
+        raise OMRError(f"必须是普通文件：{path}")
+    with path.open("rb") as stream:
+        if identity(os.fstat(stream.fileno())) != identity(info):
+            raise OMRError(f"文件在读取前已改变：{path}")
+        return stream.read(), identity(info)
+
+
+def require_path(parent, value, expected, label):
+    """按原链接检查实际文件，已清理的 work/../ 不能借 resolve() 恢复。"""
+    if not isinstance(value, str) or not value:
+        raise OMRError(f"{label}缺少有效路径。")
+    # 转成 Path 也会丢失文件名后的斜杠，先按原字符串检查。
+    candidate = os.path.join(parent, value)
+    if not os.path.isfile(candidate) or Path(candidate).resolve() != expected:
+        raise OMRError(f"{label}与本次材料不一致：{candidate}")
 
 
 def content_id_from_url(platform, url):
@@ -90,6 +122,7 @@ class RunWorkspace:
     evidence_path: Optional[str] = None
     review: ReviewState = ReviewState()
     error: Optional[str] = None
+    assembly_evidence: object = _UNBOUND
 
     @classmethod
     def create(cls, cwd, platform, input_url, output=None):
@@ -119,12 +152,11 @@ class RunWorkspace:
         return workspace
 
     @classmethod
-    def load(cls, run_dir):
+    def load(cls, run_dir, *, state=None):
         """从既有 manifest.json 恢复运行状态，供复核入口续用交付边界。"""
         run_dir = Path(run_dir).resolve()
-        state = json.loads(
-            (run_dir / "manifest.json").read_text(encoding="utf-8")
-        )
+        if state is None:
+            state = json.loads((run_dir / "manifest.json").read_text(encoding="utf-8"))
         result_path = Path(state["result_path"])
         output_override = (
             result_path if result_path.resolve() != (run_dir / "content.md") else None
@@ -144,7 +176,12 @@ class RunWorkspace:
             evidence_path=state.get("evidence_path"),
             review=ReviewState.from_dict(state),
             error=state.get("error"),
+            assembly_evidence=state.get(ASSEMBLY_EVIDENCE, _UNBOUND),
         )
+        if not workspace.result_path.is_absolute() or state["result_path"] != str(workspace.result_path):
+            raise OMRError("运行清单的正文位置无效。")
+        if "evidence_path" in state and not (isinstance(workspace.evidence_path, str) and workspace.evidence_path):
+            raise OMRError("清单证据索引缺少有效路径。")
         corrections_file = run_dir / "review" / "corrections.json"
         interrupted_review_cleanup = (
             workspace.status == "success"
@@ -176,6 +213,51 @@ class RunWorkspace:
     @property
     def evidence_dir(self):
         return self.run_dir / "evidence"
+
+    @property
+    def has_evidence_binding(self):
+        return self.assembly_evidence is not _UNBOUND
+
+    def require_review_directory(self):
+        path = self.review.path
+        if not isinstance(path, str) or not path:
+            raise OMRError("复核目录路径无效。")
+        directory = self.run_dir / path
+        if not directory.is_dir() or directory.resolve() != self.run_dir / "review":
+            raise OMRError("复核目录不属于本次运行。")
+
+    def check_video_index(self, data):
+        """核对有可用主轨的视频索引，含未绑定但声明了索引的历史复核。"""
+        if self.evidence_path is not None:
+            require_path(self.run_dir, self.evidence_path, self.run_dir / INDEX, "清单证据索引")
+        index = json.loads(data)
+        if not isinstance(index, dict) or type(index.get("version")) is not int or index["version"] != 1:
+            raise OMRError("本次证据索引的格式无效。")
+        require_path(self.run_dir, index.get("result_path"), self.result_path, "索引正文")
+        entries = index.get("entries")
+        kind, material = ("review", REVIEW_INPUT) if self.review.path is not None else ("subtitle", SUBTITLE_SNAPSHOT)
+        if not (
+            isinstance(entries, list) and len(entries) == 1
+            and isinstance(entries[0], dict) and entries[0].get("kind") == kind
+        ):
+            raise OMRError("证据索引的材料类型或数量与主轨不一致。")
+        require_path(self.run_dir, entries[0].get("path"), self.run_dir / material, "索引材料")
+        return index
+
+    def read_assembly_evidence(self):
+        """复核与整理共用同一对原始材料，校验、解析和版本记录使用同一份字节。"""
+        primary = REVIEW_INPUT if self.review.path is not None else SUBTITLE_SNAPSHOT
+        paths = (INDEX, primary)
+        binding = self.assembly_evidence
+        if self.has_evidence_binding and (not isinstance(binding, dict) or binding.keys() != set(paths)):
+            raise OMRError("运行清单中的同轮证据绑定无效或不完整。")
+        contents, digests = {}, {}
+        for path in paths:
+            contents[path], _ = regular_file(self.run_dir / path)
+            digests[path] = hashlib.sha256(contents[path]).hexdigest()
+            if self.has_evidence_binding and binding[path] != digests[path]:
+                raise OMRError(f"清单中的同轮证据绑定与实际文件不匹配：{path}")
+        return self.check_video_index(contents[INDEX]), contents[primary], digests
 
     def evidence_link(self):
         """正文中可用的证据索引链接；未发布证据时为 None。"""
@@ -227,8 +309,8 @@ class RunWorkspace:
     def publish_evidence(self, manifest, work_dir):
         """按白名单快照发布脚本证据，材料齐备后发布索引；失败即结构化报错。
 
-        ASR 原文与证据帧由 review/ 承载，这里只引用不复制；可靠字幕轨发布
-        cue 白名单快照；图文发布逐图原图与 OCR 原始识别结果。
+        有复核包时引用原始 cue 与证据帧；无复核包时发布现有首轨 cue 白名单快照；
+        图文发布逐图原图与 OCR 原始识别结果。
         """
         entries = []
         if manifest.content_type == "image_gallery":
@@ -248,7 +330,7 @@ class RunWorkspace:
                 "ocr-snapshot.json",
                 json.dumps({"images": snap_images}, ensure_ascii=False, indent=2) + "\n",
             )
-        elif manifest.subtitle_tracks and manifest.review.status == "not_required":
+        elif manifest.subtitle_tracks and not manifest.review.path:
             track = manifest.subtitle_tracks[0]
             snapshot = {
                 "track": {"language": track.language, "kind": track.kind},
@@ -262,18 +344,22 @@ class RunWorkspace:
                 "subtitle-cues.json",
                 json.dumps(snapshot, ensure_ascii=False, indent=2) + "\n",
             )
+            note = (
+                f"主轨原文（{track.label()}）" if manifest.primary_track is not None
+                else f"原在线{track.label()}（可能不完整）"
+            )
             entries.append(
                 {
                     "kind": "subtitle",
-                    "path": "evidence/subtitle-cues.json",
-                    "note": f"主轨原文（{track.label()}）",
+                    "path": SUBTITLE_SNAPSHOT,
+                    "note": note,
                 }
             )
         if manifest.review.path:
             entries.append(
                 {
                     "kind": "review",
-                    "path": "review/input.json",
+                    "path": REVIEW_INPUT,
                     "note": "ASR 原始 cue 与画面证据帧（相对运行目录）",
                 }
             )
@@ -284,10 +370,19 @@ class RunWorkspace:
             ),
             "entries": entries,
         }
+        if manifest.content_type == "video" and manifest.primary_track is not None and not manifest.review.path:
+            preamble = source_preamble(manifest).encode("utf-8")
+            index["source_preamble"] = {"size": len(preamble), "sha256": hashlib.sha256(preamble).hexdigest()}
         self.write_evidence_atomic(
             "index.json", json.dumps(index, ensure_ascii=False, indent=2) + "\n"
         )
-        self.evidence_path = "evidence/index.json"
+        self.evidence_path = INDEX
+        if manifest.content_type == "video" and manifest.primary_track is not None:
+            # 此时证据刚由本轮发布。后续清单写回只传递原值。
+            self.assembly_evidence = {
+                path: hashlib.sha256((self.run_dir / path).read_bytes()).hexdigest()
+                for path in (INDEX, entries[0]["path"])
+            }
 
     @property
     def manifest_path(self):
@@ -374,7 +469,7 @@ class RunWorkspace:
         """记录当前复核失败；已完成终态不改写，已记录的同一失败直接复用。"""
         try:
             durable = type(self).load(self.run_dir)
-        except (OSError, ValueError, KeyError, json.JSONDecodeError):
+        except (OSError, ValueError, KeyError, OMRError):
             return None
         same_recorded_failure = (
             durable.status == "error"
@@ -421,6 +516,8 @@ class RunWorkspace:
         }
         if self.evidence_path:
             payload["evidence_path"] = self.evidence_path
+        if self.has_evidence_binding:
+            payload[ASSEMBLY_EVIDENCE] = self.assembly_evidence
         payload.update(self.review.to_dict())
         if self.error is not None:
             payload["error"] = self.error

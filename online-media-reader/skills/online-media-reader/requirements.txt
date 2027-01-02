@@ -4,8 +4,9 @@ yt-dlp
 # B站 API 对 Python TLS 指纹返回 412，需要系统 curl 作为备用 HTTP 通道
 # curl 为 macOS/Linux 系统自带命令，通常无需单独安装
 
-# 语音转写分支
-faster-whisper
+# 语音转写分支：规避 PyAV 19.0.2 解码 WAV 时出现的 metadata_errors
+faster-whisper==1.2.1
+av==14.2.0
 
 # 图片 OCR 分支（简体中文模型随包下载）
 # 注意：paddleocr 3.7 与 paddlepaddle 3.0 不兼容（PIR 断言错误），

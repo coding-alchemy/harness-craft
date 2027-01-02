@@ -59,17 +59,19 @@ def _print_failure(exc, stage, run_dir=None, workspace=None):
     print(json.dumps(payload, ensure_ascii=False), file=sys.stderr)
 
 
-def main(argv=None):
+def main(argv=None) -> int:
     run_dir_arg = None
     workspace = None
     stage = "loading"
     try:
         args = parse_args(argv)
         run_dir_arg = str(Path(args.run_dir).resolve())
-        workspace = RunWorkspace.load(args.run_dir)
+        loaded = RunWorkspace.load(args.run_dir)
+        base = review.require_review_base(loaded)
+        workspace = loaded
         stage = "reviewing"
         workspace.start_review_attempt()
-        payload = review.apply(workspace, args.corrections)
+        payload = review.apply(workspace, args.corrections, base=base)
         print(json.dumps(payload, ensure_ascii=False))
         return 0
     except OMRError as exc:

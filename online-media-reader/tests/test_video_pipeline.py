@@ -5,6 +5,7 @@
 测试不访问真实网络，不产生仓库内残留。
 """
 
+import io
 import json
 import os
 import shlex
@@ -13,6 +14,7 @@ import subprocess
 import sys
 import textwrap
 import types
+from http.client import HTTPResponse
 from pathlib import Path
 
 import pytest
@@ -434,6 +436,267 @@ def test_douyin_direct_media_does_not_require_browser(monkeypatch, work_root):
     assert manifest.processing_path == "语音转写（ASR）"
 
 
+@pytest.fixture
+def douyin_keep_media(monkeypatch, work_root):
+    sys.path.insert(0, str(MODULE_DIR / "scripts"))
+    from omr import pipeline
+    from omr.model import ContentManifest, MediaSources
+
+    url = "https://cdn/video.mp4"
+    manifest = ContentManifest(
+        platform="douyin",
+        original_url="u",
+        canonical_url="u",
+        content_type="video",
+        title="合成流",
+        media_sources=MediaSources(audio=url, muxed=url, referer="https://www.douyin.com/"),
+    )
+    workdir = work_root / "run/work"
+    workdir.mkdir(parents=True)
+    artifacts = workdir.parent / "artifacts"
+    downloads, audio_sources, frame_sources = [], [], []
+
+    def extract_audio(source, dest, *, require_complete=False):
+        if require_complete:
+            assert source == workdir / "source.mp4"
+            assert not (artifacts / "source.mp4").exists()
+            assert not manifest.media_items
+        audio_sources.append(source)
+        dest.write_bytes(b"audio")
+
+    def extract_frame(source, _time, dest):
+        frame_sources.append(source)
+        dest.write_bytes(b"frame")
+
+    monkeypatch.setattr(pipeline.media, "extract_audio", extract_audio)
+    monkeypatch.setattr(pipeline.media, "extract_frame", extract_frame)
+    monkeypatch.setattr(
+        pipeline.media,
+        "transcribe_audio",
+        lambda *_args, **_kwargs: [{"start": 0, "end": 1, "text": "正文"}],
+    )
+    return manifest, workdir, artifacts, downloads, audio_sources, frame_sources
+
+
+@pytest.fixture
+def fake_douyin_keep_media(monkeypatch, douyin_keep_media):
+    from omr import pipeline
+
+    _, _, _, downloads, _, _ = douyin_keep_media
+
+    def download(url, dest, referer=None, **_options):
+        downloads.append((url, referer))
+        dest.write_bytes(b"media")
+
+    monkeypatch.setattr(pipeline.media, "download_direct", download)
+    return douyin_keep_media
+
+
+def test_douyin_kept_muxed_source_is_downloaded_once(fake_douyin_keep_media):
+    from omr import pipeline
+
+    manifest, workdir, artifacts, downloads, audio_sources, frame_sources = fake_douyin_keep_media
+    pipeline.process(manifest, workdir, artifacts, keep_media=True)
+
+    kept = artifacts / "source.mp4"
+    sources = manifest.media_sources
+    assert downloads == [(sources.muxed, sources.referer)]
+    assert audio_sources == [workdir / "source.mp4"]
+    assert {Path(source) for source in frame_sources} == {kept}
+    review_input = workdir.parent / "review/input.json"
+    assert manifest.review.required and review_input.is_file()
+    frame, = json.loads(review_input.read_text(encoding="utf-8"))["cues"][0]["frames"]
+    assert (workdir.parent / frame).stat().st_size > 0
+    assert manifest.media_items == [{"path": str(kept)}]
+    assert kept.read_bytes() == b"media" and not (workdir / "source.mp4").exists()
+
+
+def test_douyin_distinct_sources_stay_separate(fake_douyin_keep_media):
+    from omr import pipeline
+    from omr.model import MediaSources
+
+    manifest, workdir, artifacts, downloads, audio_sources, frame_sources = fake_douyin_keep_media
+    manifest.media_sources = MediaSources(
+        audio="https://cdn/audio.m4a",
+        muxed=manifest.media_sources.muxed,
+        referer=manifest.media_sources.referer,
+    )
+    pipeline.process(manifest, workdir, artifacts, keep_media=True)
+
+    sources = manifest.media_sources
+    assert len(downloads) == 2
+    assert set(downloads) == {(sources.audio, sources.referer), (sources.muxed, sources.referer)}
+    assert audio_sources == [workdir / "source.m4a"]
+    assert frame_sources == [artifacts / "source.mp4"]
+
+
+@pytest.mark.parametrize("failure", ["download", "extract", "publish"])
+def test_kept_muxed_failure_stops_before_asr(monkeypatch, fake_douyin_keep_media, failure):
+    from omr import pipeline
+    from omr.model import OMRError
+
+    manifest, workdir, artifacts, downloads, audio_sources, frame_sources = fake_douyin_keep_media
+    if failure == "download":
+        def fail_download(url, dest, referer=None, **_options):
+            downloads.append((url, referer))
+            dest.write_bytes(b"incomplete")
+            dest.with_suffix(".mp4.part").write_bytes(b"incomplete")
+            raise OMRError("下载中断")
+
+        monkeypatch.setattr(pipeline.media, "download_direct", fail_download)
+        error, message = OMRError, "下载中断"
+    elif failure == "extract":
+        def fail_extract(source, dest, *, require_complete):
+            assert require_complete and source == workdir / "source.mp4"
+            assert not (artifacts / "source.mp4").exists()
+            assert not manifest.media_items
+            audio_sources.append(source)
+            dest.write_bytes(b"incomplete")
+            raise OMRError("音频提取失败")
+
+        monkeypatch.setattr(pipeline.media, "extract_audio", fail_extract)
+        error, message = OMRError, "音频提取失败"
+    else:
+        def fail_publish(_source, _target):
+            raise OSError("发布失败")
+
+        monkeypatch.setattr(Path, "replace", fail_publish)
+        error, message = OSError, "发布失败"
+
+    monkeypatch.setattr(pipeline.media, "transcribe_audio", lambda *_args, **_kwargs: pytest.fail("不应转写"))
+    with pytest.raises(error, match=message):
+        pipeline.process(manifest, workdir, artifacts, keep_media=True)
+    assert downloads == [(manifest.media_sources.muxed, manifest.media_sources.referer)]
+    assert audio_sources == ([] if failure == "download" else [workdir / "source.mp4"])
+    assert not frame_sources and not manifest.media_items
+    assert not (artifacts / "source.mp4").exists()
+    assert not list(workdir.iterdir())
+
+
+@pytest.mark.parametrize(
+    "status, headers, wire_body, error",
+    [
+        pytest.param(200, b"Content-Length: 50\r\n", b"media", "响应体不完整", id="early-eof"),
+        pytest.param(
+            200, b"Content-Length: 50, 50\r\n", b"media", "响应体不完整", id="combined-short-200",
+        ),
+        pytest.param(
+            200, b"Content-Length: 5\r\nContent-Length: 50\r\n",
+            b"media", "响应体不完整", id="conflicting-short-200",
+        ),
+        pytest.param(200, b"Content-Length: 5\r\n", b"media", None, id="complete"),
+        pytest.param(200, b"Content-Length: 5, 05\r\n", b"media", None, id="combined-complete-200"),
+        pytest.param(200, b"", b"media", None, id="unknown-length"),
+        pytest.param(
+            200, b"Content-Range: bytes 0-4/50\r\nContent-Length: 5\r\n", b"media",
+            "资源不完整", id="partial-range-on-200",
+        ),
+        pytest.param(
+            200, b"Content-Range: bytes 0-4/5\r\nContent-Length: 5\r\n", b"media",
+            None, id="full-range-on-200",
+        ),
+        pytest.param(
+            200, b"Transfer-Encoding: chunked\r\n", b"5\r\nmedia\r\n0\r\n\r\n", None, id="chunked",
+        ),
+        pytest.param(
+            206, b"Content-Range: bytes 0-4/50\r\nContent-Length: 5\r\n", b"media",
+            "资源不完整", id="prefix",
+        ),
+        pytest.param(206, b"Content-Range: bytes 1-5/6\r\n", b"media", "资源不完整", id="suffix"),
+        pytest.param(206, b"Content-Range: bytes 0-4/*\r\n", b"media", "资源不完整", id="unknown-total"),
+        pytest.param(206, b"", b"media", "资源不完整", id="missing-range"),
+        pytest.param(
+            206, b"Content-Range: bytes 0-4/5\r\nContent-Range: bytes 1-5/6\r\n",
+            b"media", "资源不完整", id="duplicate-ranges",
+        ),
+        pytest.param(
+            206, b"Content-Range: bytes 0-4/5, bytes 1-5/6\r\n", b"media",
+            "资源不完整", id="combined-ranges",
+        ),
+        pytest.param(
+            206, b"Content-Range: bytes 0-4/5\r\nContent-Type: multipart/byteranges; boundary=x\r\n",
+            b"media", "资源不完整", id="multipart-with-range",
+        ),
+        pytest.param(
+            206, b"Content-Range: bytes 0-4/5\r\nContent-Type: video/mp4\r\n"
+            b"Content-Type: multipart/byteranges; boundary=x\r\n",
+            b"media", "资源不完整", id="duplicate-content-type",
+        ),
+        pytest.param(
+            206, b"Content-Range: bytes 0-4/5\r\n"
+            b"Content-Type: video/mp4; name=x, multipart/byteranges; boundary=x\r\n",
+            b"media", "资源不完整", id="combined-content-type",
+        ),
+        pytest.param(
+            206, b'Content-Range: bytes 0-4/5\r\nContent-Type: video/mp4; name="a,b"\r\n',
+            b"media", None, id="quoted-content-type-parameter",
+        ),
+        pytest.param(
+            206, b"Content-Range: bytes 0-4/5\r\nContent-Length: 5\r\nContent-Length: 6\r\n",
+            b"media", "资源不完整", id="conflicting-length-headers",
+        ),
+        pytest.param(
+            206, b"Content-Range: bytes 0-4/5\r\nContent-Length: 5, 6\r\n",
+            b"media", "资源不完整", id="conflicting-length-list",
+        ),
+        pytest.param(
+            206, b"Content-Range: bytes 0-4/5\r\nContent-Length: +5\r\n",
+            b"media", "资源不完整", id="invalid-length",
+        ),
+        pytest.param(
+            206, b"Content-Range: bytes 0-4/5\r\nContent-Length: 5\r\nContent-Length: 5\r\n",
+            b"media", None, id="equal-length-headers",
+        ),
+        pytest.param(
+            206, b"Content-Range: bytes 0-4/5\r\nContent-Length: 5, 05\r\n",
+            b"media", None, id="equal-length-list",
+        ),
+        pytest.param(206, b"Content-Range: bytes 0-49/50\r\n", b"media", "资源不完整", id="short-range-body"),
+        pytest.param(206, b"Content-Range: bytes 0-3/4\r\n", b"media", "资源不完整", id="long-range-body"),
+        pytest.param(
+            206, b"Content-Range: bytes 0-4/5\r\nContent-Length: 5\r\n", b"media", None, id="full-range",
+        ),
+        pytest.param(
+            206, b"Content-Range: Bytes 00-04/05\r\nTransfer-Encoding: chunked\r\n",
+            b"5\r\nmedia\r\n0\r\n\r\n", None, id="full-range-chunked",
+        ),
+    ],
+)
+def test_douyin_kept_muxed_http_body(
+    monkeypatch, douyin_keep_media, status, headers, wire_body, error
+):
+    from omr import pipeline
+    from omr.model import OMRError
+
+    manifest, workdir, artifacts, downloads, audio_sources, frame_sources = douyin_keep_media
+
+    def open_response(request, *, timeout):
+        downloads.append((request.full_url, request.get_header("Referer")))
+        assert request.get_header("Range") is None
+        raw = f"HTTP/1.1 {status}\r\n".encode() + headers + b"\r\n" + wire_body
+        response = HTTPResponse(types.SimpleNamespace(makefile=lambda _mode: io.BytesIO(raw)))
+        response.begin()
+        return response
+
+    monkeypatch.setattr(pipeline.media, "urlopen", open_response)
+    kept = artifacts / "source.mp4"
+    if error:
+        monkeypatch.setattr(
+            pipeline.media, "transcribe_audio", lambda *_args, **_kwargs: pytest.fail("不应转写")
+        )
+        with pytest.raises(OMRError, match=error):
+            pipeline.process(manifest, workdir, artifacts, keep_media=True)
+        assert not audio_sources and not frame_sources and not manifest.media_items
+        assert not kept.exists() and not list(workdir.iterdir())
+        assert not manifest.review.required and not (workdir.parent / "review/input.json").exists()
+    else:
+        pipeline.process(manifest, workdir, artifacts, keep_media=True)
+        assert kept.read_bytes() == b"media"
+        assert audio_sources == [workdir / "source.mp4"] and frame_sources == [kept]
+        assert manifest.review.required
+    assert downloads == [(manifest.media_sources.muxed, manifest.media_sources.referer)]
+
+
 def test_blank_asr_segments_are_treated_as_no_result(monkeypatch, work_root):
     import sys as _sys
 
@@ -520,6 +783,15 @@ def test_chinese_asr_receives_language_and_page_context(work_root):
     assert "示例UP主" in whisper
     assert "--download-root" in whisper
     assert str(work_root / ".media" / "tools" / "faster-whisper") in whisper
+
+
+def test_asr_dependencies_select_verified_pair():
+    spec = MODULE_DIR / "requirements.txt"
+    lines = [line.strip() for line in spec.read_text().splitlines()]
+    assert {line for line in lines if line.startswith(("faster-whisper", "av=="))} == {
+        "faster-whisper==1.2.1",
+        "av==14.2.0",
+    }
 
 
 def test_whisper_dependency_check_does_not_require_downloader(monkeypatch):

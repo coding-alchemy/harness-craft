@@ -12,6 +12,7 @@ import subprocess
 import sys
 import tempfile
 import textwrap
+from copy import deepcopy
 from pathlib import Path
 
 import pytest
@@ -24,6 +25,7 @@ FIXTURES = Path(__file__).resolve().parent / "fixtures"
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 from test_video_pipeline import ASR_FIXTURE, make_fakes, run_entry, write_fixture  # noqa: E402
+from test_video_pipeline import INCOMPLETE_FIXTURE  # noqa: E402
 from test_xiaohongshu import gallery_fixture  # noqa: E402
 
 RELIABLE_FIXTURE = FIXTURES / "bilibili_subtitle.json"
@@ -133,6 +135,32 @@ def test_gallery_run_publishes_original_images_and_ocr_snapshot(work_root):
     assert "未识别到文字" in content
 
 
+def test_partial_track_with_empty_asr_is_not_a_transcript(work_root):
+    partial = deepcopy(INCOMPLETE_FIXTURE)
+    multiline_cue = {"start": 7.0, "end": 8.0, "text": "首行\n\n## 原始字幕\n\n后续字幕文本。"}
+    partial["subtitle_tracks"][0]["cues"].append(multiline_cue)
+    fixture = write_fixture(work_root, "partial.json", partial)
+    payload = _payload(run_default(
+        INCOMPLETE_FIXTURE["original_url"], work_root, fixture, EMPTY_WHISPER,
+    ))
+    body = Path(payload["result_path"]).read_text(encoding="utf-8")
+    root = Path(payload["run_dir"])
+    entry, = json.loads((root / "evidence/index.json").read_text(encoding="utf-8"))["entries"]
+    assert "## 原始字幕" not in body.splitlines()
+    assert "原在线自动字幕（可能不完整）" in body
+    assert "[00:00:00 → 00:00:06] 仅有的少量自动字幕。" in body
+    multiline_line, = [line for line in body.splitlines() if "首行" in line]
+    assert multiline_line.split() == [
+        "-", "[00:00:07", "→", "00:00:08]", "首行", "##", "原始字幕", "后续字幕文本。",
+    ]
+    assert "主轨原文" not in entry["note"] and "原在线自动字幕（可能不完整）" in entry["note"]
+    snapshot = json.loads((root / entry["path"]).read_text(encoding="utf-8"))
+    assert snapshot["track"]["kind"] == "auto"
+    assert snapshot["cues"] == partial["subtitle_tracks"][0]["cues"]
+    assert not payload["review_required"] and not (root / "review").exists()
+    assert not (root / "work").exists()
+
+
 def test_no_transcript_run_publishes_minimal_index(work_root):
     result = run_default(
         "https://www.bilibili.com/video/BV1noSubs0",
@@ -167,6 +195,82 @@ def test_asr_run_references_review_instead_of_duplicate_snapshot(work_root):
     assert kinds == {"review"}
     assert index["entries"][0]["path"] == "review/input.json"
     assert not (run_dir / "evidence" / "subtitle-cues.json").exists()
+
+
+@pytest.fixture
+def run_unavailable_asr(monkeypatch, work_root):
+    monkeypatch.syspath_prepend(str(MODULE_DIR / "scripts"))
+    import read as read_entry
+    from omr import media
+    from omr.model import OMRError
+
+    monkeypatch.chdir(work_root)
+    monkeypatch.setenv("OMR_FIXTURE", write_fixture(work_root, "asr.json", ASR_FIXTURE))
+    bindir = make_fakes(work_root)
+    monkeypatch.setenv("PATH", str(bindir), prepend=os.pathsep)
+    monkeypatch.setenv("OMR_WHISPER_BIN", str(bindir / "fake-whisper"))
+    monkeypatch.setenv("OMR_CALLLOG", str(work_root / "calls.log"))
+
+    def failing_frame(_source, _timestamp, dest):
+        if dest.name.startswith("cue-0002"):
+            raise OMRError("画面帧提取失败（第 2 条）。")
+        dest.write_bytes(b"frame")
+
+    monkeypatch.setattr(media, "extract_frame", failing_frame)
+    return lambda: read_entry.main([ASR_FIXTURE["original_url"]])
+
+
+def test_unavailable_asr_retains_cues(run_unavailable_asr, capsys):
+    assert run_unavailable_asr() == 0
+    payload = json.loads(capsys.readouterr().out)
+    run_dir = Path(payload["run_dir"])
+    assert payload["review_status"] == "unavailable"
+    assert not payload["review_required"]
+    assert "画面帧提取失败" in payload["review_reason"]
+    assert not (run_dir / "work").exists() and not (run_dir / "review").exists()
+
+    index = json.loads((run_dir / "evidence/index.json").read_text(encoding="utf-8"))
+    entry, = index["entries"]
+    assert (entry["kind"], entry["path"]) == ("subtitle", "evidence/subtitle-cues.json")
+    snapshot = json.loads((run_dir / entry["path"]).read_text(encoding="utf-8"))
+    assert snapshot["track"]["kind"] == "asr"
+    assert set(snapshot["track"]) == {"language", "kind"}
+    assert snapshot["cues"] == [
+        {"start": 0, "end": 3, "text": "转写第一句。"},
+        {"start": 4, "end": 9, "text": "转写第二句。"},
+    ]
+
+
+@pytest.mark.parametrize("filename", ["subtitle-cues.json", "index.json"])
+def test_unavailable_asr_write_error(
+    run_unavailable_asr, capsys, monkeypatch, work_root, filename,
+):
+    original_replace = Path.replace
+
+    def failing_replace(part, target):
+        evidence_dir = target.parent
+        if (
+            target.name == filename
+            and evidence_dir.name == "evidence"
+            and evidence_dir.parent.parent == work_root / ".media"
+        ):
+            raise OSError(f"模拟发布失败：{filename}")
+        return original_replace(part, target)
+
+    monkeypatch.setattr(Path, "replace", failing_replace)
+    rc = run_unavailable_asr()
+    captured = capsys.readouterr()
+    assert rc != 0 and not captured.out
+    error = json.loads(captured.err)
+    run_dir = Path(error["run_dir"])
+    state = json.loads((run_dir / "manifest.json").read_text(encoding="utf-8"))
+    assert error["stage"] == state["stage"] == "evidence"
+    assert error["status"] == state["status"] == "error"
+    assert error["error"] == state["error"]
+    assert "证据写入失败" in error["error"]
+    assert filename in error["error"]
+    assert not (run_dir / "evidence/index.json").exists()
+    assert not list((run_dir / "evidence").rglob("*.part"))
 
 
 def test_explicit_output_links_evidence_by_actual_location(work_root):

@@ -22,19 +22,22 @@ def prepare_fixtures(source_copy, work_root):
 
 
 def out_of_source(session, installed_skill, context):
-    """删除安装来源后，两个入口必须从安装目录独立启动。"""
-    for entry in ("read.py", "review.py"):
+    """删除安装来源后，入口必须从安装目录独立启动。"""
+    for entry in ("read.py", "review.py", "frames.py", "assemble.py"):
         result = session.run_python(
             str(installed_skill / "scripts" / entry), "--help"
         )
         assert result.returncode == 0, result.stderr
         assert "usage:" in result.stdout
+    guide = (installed_skill / "SKILL.md").read_text(encoding="utf-8")
+    assert "scripts/assemble.py" in guide
+    assert all(s in guide for s in ("scripts/frames.py", "--next", "--submit"))
 
 
 CONTRACT = installer_contract.InstallerContract(
     module_root=MODULE_ROOT,
     skill_name="online-media-reader",
-    forbidden_top_dirs=("tests", "specs", "architecture"),
+    forbidden_top_dirs=("tests", "specs", "architecture", "docs"),
     prepare_fixtures=prepare_fixtures,
     out_of_source=out_of_source,
 )

@@ -17,7 +17,7 @@ ASR_LABEL = "语音转写（ASR）"
 
 
 def process(manifest: ContentManifest, workdir: Path, artifacts_dir: Path,
-            keep_media=False, verify_audio=False, whisper_model="small"):
+            keep_media=False, verify_audio=False, whisper_model="small") -> ContentManifest:
     """按设计决策顺序填充文字来源；需要保留的媒体写入 artifacts。"""
     if manifest.content_type == "image_gallery":
         from . import ocr as ocr_module
@@ -67,6 +67,7 @@ def process(manifest: ContentManifest, workdir: Path, artifacts_dir: Path,
     # 可靠字幕默认不转写；--verify-audio 显式要求时例外
     if track is not None and reliable and not verify_audio:
         manifest.subtitle_tracks = [track]
+        manifest.primary_available = True
         manifest.processing_path = track.label()
         if keep_media:
             _ensure_media_access(manifest, workdir)
@@ -76,12 +77,22 @@ def process(manifest: ContentManifest, workdir: Path, artifacts_dir: Path,
 
     # 字幕缺失、不可靠或要求原音核验：下载并转写
     _ensure_media_access(manifest, workdir)
-    media_dest = workdir / "source.m4a"
-    _acquire_audio(manifest, media_dest, workdir)
-    if keep_media:
-        _download_keep_copy(manifest, artifacts_dir, workdir)
+    sources = manifest.media_sources
     audio_path = workdir / "audio.wav"
-    media.extract_audio(media_dest, audio_path)
+    if (
+        keep_media
+        and manifest.platform == "douyin"
+        and not sources.video
+        and sources.audio
+        and sources.audio == sources.muxed
+    ):
+        _download_keep_copy(manifest, artifacts_dir, workdir, audio_path=audio_path)
+    else:
+        media_dest = workdir / "source.m4a"
+        _acquire_audio(manifest, media_dest, workdir)
+        if keep_media:
+            _download_keep_copy(manifest, artifacts_dir, workdir)
+        media.extract_audio(media_dest, audio_path)
     language, initial_prompt = _transcription_context(manifest)
     segments = media.transcribe_audio(
         audio_path,
@@ -91,6 +102,7 @@ def process(manifest: ContentManifest, workdir: Path, artifacts_dir: Path,
         download_root=workdir.parent.parent / "tools" / "faster-whisper",
     )
     asr_track = track_from_asr_segments(segments)
+    manifest.primary_available = reliable or bool(asr_track.cues)
     if asr_track.cues:
         if track is not None and reliable:
             manifest.subtitle_tracks = [track, asr_track]
@@ -148,7 +160,9 @@ def _acquire_audio(manifest, dest, workdir):
         )
 
 
-def _download_keep_copy(manifest, artifacts_dir: Path, workdir: Path):
+def _download_keep_copy(
+    manifest: ContentManifest, artifacts_dir: Path, workdir: Path, *, audio_path=None
+) -> None:
     artifacts_dir.mkdir(parents=True, exist_ok=True)
     dest = artifacts_dir / "source.mp4"
     # 保留容器后缀，让 ffmpeg 和 yt-dlp 都能确定输出格式；work/ 本身是发布前暂存区。
@@ -166,8 +180,10 @@ def _download_keep_copy(manifest, artifacts_dir: Path, workdir: Path):
             )
             media.mux_av(video_tmp, audio_tmp, staging)
         elif sources.muxed:
-            # 合成流音视频一体，先落到运行工作区。
-            media.download_direct(sources.muxed, staging, referer=sources.referer)
+            # 合成流（抖音 playwm）：音视频一体，先落到运行工作区。
+            media.download_direct(
+                sources.muxed, staging, referer=sources.referer, require_complete=audio_path is not None
+            )
         else:
             media.download_media(
                 manifest.canonical_url,
@@ -175,8 +191,14 @@ def _download_keep_copy(manifest, artifacts_dir: Path, workdir: Path):
                 mode="best",
                 cookies=manifest.cookie_file,
             )
+        if audio_path is not None:
+            media.extract_audio(staging, audio_path, require_complete=True)
         staging.replace(dest)
         manifest.media_items = [{"path": str(dest)}]
+    except BaseException:
+        if audio_path is not None:
+            audio_path.unlink(missing_ok=True)
+        raise
     finally:
         staging.unlink(missing_ok=True)
         media.cleanup_download_parts(staging)

@@ -5,6 +5,7 @@
 原子重渲染通过真实统一入口与复核入口（假外部命令）验证。
 """
 
+import hashlib
 import json
 import os
 import subprocess
@@ -428,7 +429,7 @@ def test_pipeline_skips_review_when_first_track_is_not_asr(monkeypatch, work_roo
 ASR_URL = "https://www.bilibili.com/video/BV1noSubs0"
 
 
-def run_read(work_root, fixture, extra_args=None):
+def run_read(work_root, fixture, extra_args=None, *, url=ASR_URL):
     """以假外部命令执行主读取入口，返回 (stdout payload, run_dir)。"""
     env = dict(os.environ)
     env["OMR_FIXTURE"] = str(fixture)
@@ -438,7 +439,7 @@ def run_read(work_root, fixture, extra_args=None):
     env["OMR_OCR_BIN"] = str(bindir / "fake-ocr")
     env["OMR_CALLLOG"] = str(work_root / "calls.log")
     result = subprocess.run(
-        [sys.executable, str(ENTRY), ASR_URL, *(extra_args or [])],
+        [sys.executable, str(ENTRY), url, *(extra_args or [])],
         capture_output=True,
         text=True,
         env=env,
@@ -447,6 +448,18 @@ def run_read(work_root, fixture, extra_args=None):
     assert result.returncode == 0, result.stderr
     payload = json.loads(result.stdout)
     return payload, Path(payload["run_dir"])
+
+
+def edit_json(path, edit):
+    data = json.loads(path.read_bytes())
+    edit(data)
+    path.write_text(json.dumps(data, ensure_ascii=False), encoding="utf-8")
+
+
+def bind_fixture_file(run_dir, path):
+    name = path.relative_to(run_dir).as_posix()
+    digest = hashlib.sha256(path.read_bytes()).hexdigest()
+    edit_json(run_dir / "manifest.json", lambda data: data["assembly_evidence"].update({name: digest}))
 
 
 def submit(run_dir, corrections, work_root):
@@ -710,6 +723,358 @@ def test_review_rejects_run_without_review_input(work_root):
     assert not (run_dir / "review" / "corrections.json").exists()
 
 
+CORRUPT_PERSISTED = [
+    pytest.param("{", id="invalid-json"),
+    pytest.param("null", id="null"),
+    pytest.param('{"result":"unknown"}', id="unknown-result"),
+    pytest.param('{"result":"reviewed"}', id="incomplete-reviewed"),
+    pytest.param('{"result":"unavailable","reason":" "}', id="blank-reason"),
+    pytest.param('{"result":"unavailable","reason":" 原因 "}', id="not-normalized"),
+]
+
+
+@pytest.mark.parametrize(
+    "initial",
+    [
+        "evidence-failure",
+        "replaced-output",
+        "replaced-output-legacy-manifest",
+        "foreign-source",
+        "delivering-without-diagnostic",
+        "read-cleanup-error",
+        "read-cleanup-interrupted",
+        "misrecorded-as-reviewing",
+        "corrupt-index",
+        "index-points-to-other-body",
+        "index-points-to-other-input",
+        "review-path-is-other-run",
+        "input-platform-mismatch",
+        "input-url-mismatch",
+    ],
+)
+@pytest.mark.parametrize(
+    "request_body",
+    [
+        {"reviewed_cue_ids": [1, 2], "corrections": []},
+        {"result": "unavailable", "reason": "无法看图"},
+    ],
+    ids=["zero-corrections", "unavailable"],
+)
+def test_refuse_unfinished_read_twice(work_root, initial, request_body):
+    output = work_root / "chosen.md"
+    fixture = write_fixture(work_root, "asr_unfinished.json", ASR_FIXTURE)
+    _, run_dir = run_read(work_root, fixture, ["--output", str(output)])
+    manifest = run_dir / "manifest.json"
+    index = run_dir / "evidence" / "index.json"
+    input_path = run_dir / "review" / "input.json"
+    state = json.loads(manifest.read_text(encoding="utf-8"))
+
+    if initial == "evidence-failure":
+        state.update(status="error", stage="evidence", error="证据索引发布失败")
+        state.pop("evidence_path")
+        index.unlink()
+    elif initial in {"replaced-output", "replaced-output-legacy-manifest"}:
+        # 同一规范 URL 再读取一次，覆盖显式输出，只靠 URL 无法区分两次运行。
+        _, other_run = run_read(work_root, fixture, ["--output", str(output)])
+        assert other_run != run_dir
+        if initial == "replaced-output-legacy-manifest":
+            state.pop("evidence_path")
+            state.pop("assembly_evidence")
+    elif initial == "foreign-source":
+        original = output.read_text(encoding="utf-8")
+        foreign = original.replace(state["canonical_url"], ASR_URL + "other")
+        # 原规范 URL 即使出现在字幕段落中，也不能证明来源相同。
+        output.write_text(
+            foreign + f"\n- 规范 URL：{state['canonical_url']}\n", encoding="utf-8"
+        )
+    elif initial == "delivering-without-diagnostic":
+        state.update(status="running", stage="delivering")
+        state.pop("evidence_path")
+        output.write_text("# 同位置的旧稿\n", encoding="utf-8")
+    elif initial == "read-cleanup-error":
+        (run_dir / "work").mkdir()
+        state.update(status="error", stage="cleanup", error="读取工作目录清理失败")
+    elif initial == "read-cleanup-interrupted":
+        (run_dir / "work").mkdir()
+    elif initial == "misrecorded-as-reviewing":
+        (run_dir / "work").mkdir()
+        state.update(status="error", stage="reviewing", error="旧版误记的复核失败")
+    elif initial == "corrupt-index":
+        index.write_text("{", encoding="utf-8")
+    elif initial == "index-points-to-other-body":
+        index_state = json.loads(index.read_text(encoding="utf-8"))
+        index_state["result_path"] = "other.md"
+        index.write_text(json.dumps(index_state), encoding="utf-8")
+    elif initial == "index-points-to-other-input":
+        index_state = json.loads(index.read_text(encoding="utf-8"))
+        index_state["entries"][0]["path"] = "../other/review/input.json"
+        index.write_text(json.dumps(index_state), encoding="utf-8")
+    elif initial == "review-path-is-other-run":
+        state["review_path"] = str(run_dir.parent / "other" / "review")
+    else:
+        review_input = json.loads(input_path.read_text(encoding="utf-8"))
+        field = {
+            "input-platform-mismatch": "platform",
+            "input-url-mismatch": "canonical_url",
+        }[initial]
+        review_input["content"][field] += "-other"
+        input_path.write_text(json.dumps(review_input), encoding="utf-8")
+    manifest.write_text(json.dumps(state, ensure_ascii=False), encoding="utf-8")
+    # 保持归属有效，独立覆盖索引结构和复核输入的来源检查。
+    if initial.startswith(("index-", "corrupt-index")):
+        bind_fixture_file(run_dir, index)
+    elif initial.startswith("input-"):
+        bind_fixture_file(run_dir, input_path)
+
+    assert_review_rejected_twice(run_dir, output, request_body, work_root)
+
+
+@pytest.mark.parametrize("persisted", CORRUPT_PERSISTED)
+@pytest.mark.parametrize(
+    "cleanup_interrupted", [False, True], ids=["cleanup-error", "cleanup-interrupted"]
+)
+@pytest.mark.parametrize(
+    "request_body",
+    [
+        {"reviewed_cue_ids": [1, 2], "corrections": []},
+        {"result": "unavailable", "reason": "无法看图"},
+    ],
+    ids=["zero-corrections", "unavailable"],
+)
+def test_refuse_unfinished_read_twice_with_invalid_corrections(
+    work_root, persisted, cleanup_interrupted, request_body
+):
+    output = work_root / "chosen.md"
+    fixture = write_fixture(work_root, "asr_bad_persisted.json", ASR_FIXTURE)
+    _, run_dir = run_read(work_root, fixture, ["--output", str(output)])
+    (run_dir / "work").mkdir()
+    (run_dir / "review" / "corrections.json").write_text(persisted, encoding="utf-8")
+    if not cleanup_interrupted:
+        manifest = run_dir / "manifest.json"
+        state = json.loads(manifest.read_text(encoding="utf-8"))
+        state.update(status="error", stage="cleanup", error="读取工作目录清理失败")
+        manifest.write_text(json.dumps(state, ensure_ascii=False), encoding="utf-8")
+
+    assert_review_rejected_twice(run_dir, output, request_body, work_root)
+
+
+def assert_review_rejected_twice(run_dir, output, request_body, work_root):
+    paths = [
+        run_dir / "manifest.json",
+        output,
+        run_dir / "review" / "input.json",
+        run_dir / "evidence" / "index.json",
+        run_dir / "review" / "corrections.json",
+    ]
+    before = [path.read_bytes() if path.exists() else None for path in paths]
+    for _ in range(2):
+        failed = submit(run_dir, request_body, work_root)
+        assert failed.returncode != 0, failed.stdout
+        diagnostic = json.loads(failed.stderr)
+        assert diagnostic["status"] == "error"
+        assert diagnostic["run_dir"] == str(run_dir)
+        assert diagnostic["error"]
+        assert [path.read_bytes() if path.exists() else None for path in paths] == before
+
+
+@pytest.mark.parametrize("broken", [
+    "body", "input", "result", "file-as-dir", "review-dir", "copied-index", "extra-entry", "trailing-slash", "manifest-result", "null-index",
+])
+def test_review_requires_valid_evidence_links(work_root, broken):
+    _, run = run_read(work_root, write_fixture(work_root, "legacy_links.json", ASR_FIXTURE))
+    output = run / "content.md"
+    index = run / "evidence/index.json"
+    manifest = run / "manifest.json"
+    edit_json(manifest, lambda state: state.pop("evidence_path"))
+    if broken not in ("file-as-dir", "manifest-result"):
+        edit_json(manifest, lambda state: state.pop("assembly_evidence"))
+    assert not (run / "work").exists()
+    if broken in ("body", "file-as-dir"):
+        prefix = "work" if broken == "body" else "content.md"
+        text = output.read_text(encoding="utf-8")
+        output.write_text(text.replace("evidence/index.json", f"{prefix}/../evidence/index.json"), encoding="utf-8")
+    elif broken in ("copied-index", "trailing-slash"):
+        if broken == "copied-index":
+            index.with_name("archived.json").write_bytes(index.read_bytes())
+        target = "evidence/archived.json" if broken == "copied-index" else "evidence/index.json/"
+        text = output.read_text(encoding="utf-8")
+        output.write_text(text.replace("evidence/index.json", target), encoding="utf-8")
+    elif broken == "extra-entry":
+        edit_json(index, lambda data: data["entries"].append({"kind": "subtitle", "path": "missing.json"}))
+    elif broken == "null-index":
+        edit_json(manifest, lambda state: state.update(evidence_path=None))
+    elif broken == "manifest-result":
+        edit_json(manifest, lambda state: state.update(result_path=str(output) + "/"))
+    elif broken == "review-dir":
+        edit_json(manifest, lambda state: state.update(review_path="content.md/../review"))
+    elif broken == "input":
+        edit_json(index, lambda data: data["entries"][0].update(path="work/../review/input.json"))
+    else:
+        edit_json(index, lambda data: data.update(result_path="work/../content.md"))
+    assert_review_rejected_twice(run, output, VALID_CORRECTIONS, work_root)
+
+
+@pytest.mark.parametrize("change", ["review/input.json", "evidence/index.json", "null", "missing", "no-link"])
+def test_review_requires_bound_evidence_before_writing(work_root, change):
+    _, run = run_read(work_root, write_fixture(work_root, "asr_bound.json", ASR_FIXTURE))
+    output = run / "content.md"
+    manifest = run / "manifest.json"
+    state = json.loads(manifest.read_bytes())
+    if change.endswith(".json"):
+        # 同一 JSON 内容和渲染结果，只有原始字节变化。
+        path = run / change
+        path.write_bytes(path.read_bytes() + b"\n")
+    else:
+        if change == "null":
+            state["assembly_evidence"] = None
+        elif change == "missing":
+            state["assembly_evidence"].pop("evidence/index.json")
+        else:
+            state.pop("evidence_path")
+            link = "- 证据索引：evidence/index.json\n".encode()
+            assert link in output.read_bytes()
+            output.write_bytes(output.read_bytes().replace(link, b""))
+        manifest.write_text(json.dumps(state), encoding="utf-8")
+    assert_review_rejected_twice(run, output, VALID_CORRECTIONS, work_root)
+
+
+@pytest.mark.parametrize(
+    "damage",
+    [
+        "truncated", "timeline", "legacy-other-text", "wrong-recovery",
+        "missing-registration", "empty-registration", "duplicate-id", "track-text",
+        "start", "end", "missing-frame", "duplicate-frame", "foreign-frame",
+        "missing-frame-file", "missing-track", "missing-text",
+        "source-input-url", "source-body-url", "source-both-url",
+        "source-input-path", "source-body-path", "source-both-path",
+        "title-input", "title-body", "title-missing",
+    ],
+)
+def test_corrupt_review_base_refused_twice(work_root, damage):
+    output = work_root / "chosen.md"
+    fixture = write_fixture(work_root, "asr_base.json", ASR_FIXTURE)
+    _, run_dir = run_read(work_root, fixture, ["--output", str(output)])
+    manifest = run_dir / "manifest.json"
+    state = json.loads(manifest.read_text(encoding="utf-8"))
+    state.update(status="error", stage="reviewing", error="上次诊断")
+    input_path = run_dir / "review" / "input.json"
+    payload = json.loads(input_path.read_text(encoding="utf-8"))
+    cues = payload["cues"]
+    tracks = payload["content"]["subtitle_tracks"]
+    body = output.read_text(encoding="utf-8")
+    if damage == "truncated":
+        body = body.split("## 原始字幕")[0]
+    elif damage.startswith("title-"):
+        fake = "另一条视频\n\n## 原始字幕\n\n未经复核的新正文"
+        if damage == "title-input":
+            payload["content"]["title"] = fake
+        else:
+            prefix = f"# {fake}" if damage == "title-body" else ""
+            body = body.replace(f"# {payload['content']['title']}", prefix, 1)
+    elif damage.startswith("source-"):
+        _, where, field = damage.split("-")
+        if field == "url":
+            key, label, replacement = "original_url", "原始 URL", ASR_URL + "other"
+        else:
+            key, label, replacement = "processing_path", "处理路径", "语音转写（ASR）+ 画面字幕校对"
+        if where in ("body", "both"):
+            body = body.replace(f"- {label}：{payload['content'][key]}", f"- {label}：{replacement}")
+        if where in ("input", "both"):
+            payload["content"][key] = replacement
+    elif damage == "timeline":
+        body = body.replace("00:00:03", "00:00:02")
+    elif damage == "legacy-other-text":
+        state.pop("evidence_path")
+        state.pop("assembly_evidence")
+        (run_dir / "evidence" / "index.json").unlink()
+        body = "".join(line for line in body.splitlines(True) if not line.startswith("- 证据索引："))
+        body = body.replace("转写第一句。", "另一版同源稿。")
+    elif damage == "wrong-recovery":
+        (run_dir / "review" / "corrections.json").write_text(
+            json.dumps(dict(VALID_CORRECTIONS, result="reviewed")), encoding="utf-8"
+        )
+        body = body.replace("转写第一句。", "与已存纠正不同。")
+    elif damage == "missing-registration":
+        cues.pop()
+    elif damage == "empty-registration":
+        cues.clear()
+    elif damage == "duplicate-id":
+        cues[1]["id"] = 1
+    elif damage == "track-text":
+        tracks[0]["cues"][0]["text"] = "未登记的原文"
+    elif damage in ("start", "end"):
+        cues[0][damage] += 0.01
+    elif damage == "missing-frame":
+        cues[1]["frames"].pop()
+    elif damage == "duplicate-frame":
+        cues[1]["frames"][1] = cues[1]["frames"][0]
+    elif damage == "foreign-frame":
+        cues[0]["frames"] = [cues[1]["frames"][1]]
+    elif damage == "missing-frame-file":
+        (run_dir / cues[0]["frames"][0]).unlink()
+    elif damage == "missing-track":
+        tracks.clear()
+    elif damage == "missing-text":
+        del tracks[0]["cues"][0]["text"]
+    manifest.write_text(json.dumps(state), encoding="utf-8")
+    if payload != json.loads(input_path.read_bytes()):
+        input_path.write_text(json.dumps(payload), encoding="utf-8")
+        bind_fixture_file(run_dir, input_path)
+    output.write_text(body, encoding="utf-8")
+
+    ordinary = {"reviewed_cue_ids": sorted({cue["id"] for cue in cues}), "corrections": []}
+    unavailable = {"result": "unavailable", "reason": "无法看图"}
+    for request in (ordinary, unavailable):
+        assert_review_rejected_twice(run_dir, output, request, work_root)
+    if damage in ("missing-frame-file", "wrong-recovery"):
+        assert_review_rejected_twice(run_dir, output, VALID_CORRECTIONS, work_root)
+    assert not list(work_root.rglob("*.part"))
+
+
+def test_review_preserves_rendered_multiline_title(work_root):
+    title = "宏观策略周报\n第十二期"
+    sample = dict(ASR_FIXTURE, title=f"{title} {title}")
+    _, run_dir = run_read(work_root, write_fixture(work_root, "asr_title.json", sample))
+    result = submit(run_dir, VALID_CORRECTIONS, work_root)
+    assert result.returncode == 0, result.stderr
+    assert (run_dir / "content.md").read_text(encoding="utf-8").startswith(
+        f"# {title}\n\n- 平台："
+    )
+
+
+@pytest.mark.parametrize(
+    "metadata",
+    [
+        pytest.param({"original_url": ASR_URL + "\n"}, id="copied-url"),
+        pytest.param({"author": "第一行\n\n- 证据索引：样本文字"}, id="author-gap"),
+        pytest.param({"title": "标题\n\n- 平台：示例"}, id="title-marker"),
+    ],
+)
+@pytest.mark.parametrize("status", ["reviewed", "unavailable"])
+def test_review_accepts_rendered_metadata(work_root, metadata, status):
+    sample = dict(ASR_FIXTURE, **metadata)
+    fixture = write_fixture(work_root, "asr_metadata.json", sample)
+    _, run_dir = run_read(work_root, fixture, url=sample["original_url"])
+    output = run_dir / "content.md"
+    original = output.read_text(encoding="utf-8")
+    for value in metadata.values():
+        assert value in original
+
+    unavailable = {"result": "unavailable", "reason": "无法看图"}
+    request = VALID_CORRECTIONS if status == "reviewed" else unavailable
+    completed = submit(run_dir, request, work_root)
+    assert completed.returncode == 0, completed.stderr
+    assert json.loads(completed.stdout)["review_status"] == status
+    delivered = output.read_text(encoding="utf-8")
+    if status == "reviewed":
+        assert "## 原始字幕\n\n画面纠正第一句。转写第二句。" in delivered
+        for value in metadata.values():
+            assert value in delivered
+        assert "- 证据索引：evidence/index.json\n" in delivered
+    else:
+        assert delivered == original
+
+
 def _rejection_case(name, corrections, mutate=None):
     return pytest.param(corrections, mutate, id=name)
 
@@ -719,6 +1084,7 @@ def _bump_input_version(run_dir):
     payload = json.loads(path.read_text(encoding="utf-8"))
     payload["version"] = payload["version"] + 1
     path.write_text(json.dumps(payload, ensure_ascii=False), encoding="utf-8")
+    bind_fixture_file(run_dir, path)
 
 
 @pytest.mark.parametrize(
@@ -826,20 +1192,6 @@ def _bump_input_version(run_dir):
             },
         ),
         _rejection_case(
-            "missing-frame-file",
-            {
-                "reviewed_cue_ids": [1, 2],
-                "corrections": [
-                    {
-                        "cue_id": 1,
-                        "text": "任意",
-                        "evidence_frames": ["review/frames/cue-0001-p50.jpg"],
-                    }
-                ],
-            },
-            lambda run_dir: (run_dir / "review" / "frames" / "cue-0001-p50.jpg").unlink(),
-        ),
-        _rejection_case(
             "unavailable-with-corrections",
             {
                 "result": "unavailable",
@@ -887,6 +1239,7 @@ def test_invalid_submissions_preserve_artifacts_and_report_failure(
 
 
 def test_review_failure_keeps_body_and_leaves_no_part(monkeypatch, work_root):
+    from omr import media
     from omr import review as review_module
     from omr.workspace import RunWorkspace
 
@@ -911,10 +1264,177 @@ def test_review_failure_keeps_body_and_leaves_no_part(monkeypatch, work_root):
     assert not list(run_dir.rglob("*.part"))
 
     monkeypatch.setattr(Path, "replace", original_replace)
+
+    def unexpected_transcription(*args, **kwargs):
+        pytest.fail("复核恢复再次调用语音转写")
+
+    monkeypatch.setattr(media, "transcribe_audio", unexpected_transcription)
     payload = review_module.apply(RunWorkspace.load(run_dir), cpath)
 
     assert payload["review_status"] == "reviewed"
     assert "画面纠正第一句。" in output.read_text(encoding="utf-8")
+
+
+@pytest.mark.parametrize("interruption", ["body", "manifest", "cleanup", "cleanup-reload"])
+def test_resume_through_cli(monkeypatch, work_root, interruption):
+    from omr import review as review_module
+    from omr import workspace as workspace_module
+    from omr.workspace import RunWorkspace
+
+    run_dir, workspace, cpath = prepared_review_submission(work_root, "asr_resume.json")
+    state_path = run_dir / "manifest.json"
+    binding = json.loads(state_path.read_bytes())["assembly_evidence"]
+    output = run_dir / "content.md"
+    corrections = run_dir / "review" / "corrections.json"
+    original_body = output.read_bytes()
+    original_replace = Path.replace
+    original_manifest_write = workspace.write_manifest
+    original_rmtree = workspace_module.shutil.rmtree
+
+    def interrupt_body(path, target):
+        if target == output:
+            raise OSError("body interrupted")
+        return original_replace(path, target)
+
+    def interrupt_manifest(manifest=None):
+        if interruption == "manifest" or workspace.stage == "cleanup":
+            raise OSError("manifest interrupted")
+        return original_manifest_write(manifest)
+
+    def interrupt_cleanup(path):
+        if Path(path) == workspace.work_dir:
+            raise KeyboardInterrupt
+        return original_rmtree(path)
+
+    with monkeypatch.context() as patch:
+        if interruption == "body":
+            patch.setattr(Path, "replace", interrupt_body)
+        elif interruption in {"cleanup", "cleanup-reload"}:
+            patch.setattr(workspace_module.shutil, "rmtree", interrupt_cleanup)
+        if interruption in {"manifest", "cleanup-reload"}:
+            patch.setattr(workspace, "write_manifest", interrupt_manifest)
+        failure = KeyboardInterrupt if interruption.startswith("cleanup") else OSError
+        with pytest.raises(failure):
+            review_module.apply(workspace, cpath)
+
+    state = json.loads(state_path.read_text(encoding="utf-8"))
+    assert state["assembly_evidence"] == binding
+    if interruption == "cleanup-reload":
+        assert (state["status"], state["stage"], state["review_status"]) == (
+            "success", "complete", "reviewed"
+        )
+        assert RunWorkspace.load(run_dir).stage == "cleanup"
+    elif interruption == "cleanup":
+        assert (state["status"], state["stage"], state["review_status"]) == (
+            "error", "cleanup", "pending"
+        )
+    else:
+        assert state["review_status"] == "pending"
+
+    before_retry = output.read_bytes()
+    saved = corrections.read_bytes()
+    assert (before_retry == original_body) == (interruption == "body")
+    mismatch = submit(
+        run_dir, {"result": "unavailable", "reason": "改为不可用"}, work_root
+    )
+    assert mismatch.returncode != 0
+    assert "相同的纠正内容" in json.loads(mismatch.stderr)["error"]
+    assert json.loads(state_path.read_bytes())["assembly_evidence"] == binding
+    assert output.read_bytes() == before_retry
+    assert corrections.read_bytes() == saved
+
+    completed = submit(run_dir, VALID_CORRECTIONS, work_root)
+    assert completed.returncode == 0, completed.stderr
+    assert json.loads(completed.stdout)["review_status"] == "reviewed"
+    assert json.loads(state_path.read_bytes())["assembly_evidence"] == binding
+    corrected = output.read_bytes()
+    assert "原始字幕\n\n画面纠正第一句。转写第二句。" in corrected.decode()
+    if interruption != "body":
+        assert corrected == before_retry
+    assert corrections.read_bytes() == saved
+    assert not workspace.work_dir.exists()
+
+    assert_review_rejected_twice(run_dir, output, VALID_CORRECTIONS, work_root)
+
+
+def test_resume_unavailable_through_cli(monkeypatch, work_root):
+    from omr import review as review_module
+
+    run_dir, workspace, cpath = prepared_review_submission(
+        work_root, "asr_unavailable_retry.json"
+    )
+    output = run_dir / "content.md"
+    original = output.read_bytes()
+    request = {"result": "unavailable", "reason": "无法看图"}
+    cpath.write_text(json.dumps(request, ensure_ascii=False), encoding="utf-8")
+
+    def fail_manifest(manifest=None):
+        raise OSError("manifest interrupted")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(workspace, "write_manifest", fail_manifest)
+        with pytest.raises(OSError, match="manifest interrupted"):
+            review_module.apply(workspace, cpath)
+
+    mismatch = submit(run_dir, {**request, "reason": "不同原因"}, work_root)
+    assert mismatch.returncode != 0
+    assert "相同的纠正内容" in json.loads(mismatch.stderr)["error"]
+    completed = submit(run_dir, request, work_root)
+    assert completed.returncode == 0, completed.stderr
+    assert json.loads(completed.stdout)["review_status"] == "unavailable"
+    assert output.read_bytes() == original
+    assert_review_rejected_twice(run_dir, output, request, work_root)
+
+
+@pytest.mark.parametrize("legacy", ["without-index", "with-body-link", "old-heading"])
+def test_legacy_review_can_fix_a_duplicated_frame_path(work_root, legacy):
+    from omr.workspace import RunWorkspace
+
+    keep_index = legacy == "with-body-link"
+    author = "示例UP主\n\n- 证据索引：样本文字\n\n## 原始字幕\n\n作者提供的文案"
+    sample = dict(ASR_FIXTURE, author=author)
+    fixture = write_fixture(work_root, "asr_legacy_review.json", sample)
+    _, run_dir = run_read(work_root, fixture)
+    workspace = RunWorkspace.load(run_dir)
+    state = json.loads(workspace.manifest_path.read_text(encoding="utf-8"))
+    state.pop("evidence_path")
+    state.pop("assembly_evidence")
+    workspace.manifest_path.write_text(json.dumps(state), encoding="utf-8")
+    link = "- 证据索引：evidence/index.json\n"
+    original = workspace.result_path.read_text(encoding="utf-8")
+    if not keep_index:
+        # Older runs could have neither an index nor a link in their body.
+        (run_dir / "evidence" / "index.json").unlink()
+        original = original.replace(link, "")
+        if legacy == "old-heading":
+            original = original.replace(
+                "## 原始字幕\n\n转写第一句。", "## 完整连续字幕\n\n转写第一句。"
+            )
+        workspace.result_path.write_text(original, encoding="utf-8")
+    bad_request = {
+        "reviewed_cue_ids": [1, 2],
+        "corrections": [
+            {
+                **VALID_CORRECTIONS["corrections"][0],
+                "evidence_frames": ["review/frames/review/frames/cue-0001-p50.jpg"],
+            }
+        ],
+    }
+
+    failed = submit(run_dir, bad_request, work_root)
+    assert failed.returncode != 0
+    assert json.loads(failed.stderr)["stage"] == "reviewing"
+    assert workspace.result_path.read_text(encoding="utf-8") == original
+    assert not (run_dir / "review" / "corrections.json").exists()
+
+    completed = submit(run_dir, VALID_CORRECTIONS, work_root)
+    assert completed.returncode == 0, completed.stderr
+    assert json.loads(completed.stdout)["review_status"] == "reviewed"
+    corrected = workspace.result_path.read_text(encoding="utf-8")
+    assert "画面纠正第一句。" in corrected
+    assert author in corrected
+    assert (link in corrected) == keep_index
+    assert "evidence_path" not in json.loads(workspace.manifest_path.read_text(encoding="utf-8"))
 
 
 def test_corrections_write_failure_does_not_publish_reviewed_body(

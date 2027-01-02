@@ -3,6 +3,8 @@
 
 import re
 
+from .model import SubtitleTrack
+
 
 def _ts(seconds):
     seconds = int(seconds)
@@ -16,8 +18,9 @@ def _default_processing_path(manifest):
         return manifest.processing_path
     if manifest.content_type == "image_gallery":
         return "图片 OCR"
-    if manifest.subtitle_tracks:
-        return manifest.subtitle_tracks[0].label()
+    primary = manifest.primary_track
+    if primary is not None:
+        return primary.label()
     return "未获得文字（无字幕，未执行转写）"
 
 
@@ -59,7 +62,21 @@ def _continuous_transcript(track):
     return _join_transcript_pieces(cue_texts)
 
 
-def render_markdown(manifest, evidence_link=None):
+def timeline_lines(track: SubtitleTrack, *, flatten: bool) -> list[str]:
+    lines = []
+    for cue in track.cues:
+        text = cue.text
+        if not isinstance(text, str) or not text.strip():
+            continue
+        if flatten:
+            # 无全文时，残轨原文的换行不能生成报告章节。
+            text = " ".join(text.splitlines())
+        lines.append(f"- [{_ts(cue.start)} → {_ts(cue.end)}] {text}")
+    return lines
+
+
+def source_preamble(manifest):
+    """渲染标题和来源字段，边界止于处理路径之前。"""
     lines = [f"# {_display_title(manifest.title)}", ""]
     lines += [
         f"- 平台：{manifest.platform}",
@@ -73,7 +90,11 @@ def render_markdown(manifest, evidence_link=None):
         lines.append(f"- 发布时间：{manifest.published_at}")
     if manifest.duration:
         lines.append(f"- 时长：{int(manifest.duration)} 秒")
-    lines.append(f"- 处理路径：{_default_processing_path(manifest)}")
+    return "\n".join(lines) + "\n"
+
+
+def render_markdown(manifest, evidence_link=None):
+    lines = [source_preamble(manifest).removesuffix("\n"), f"- 处理路径：{_default_processing_path(manifest)}"]
     if evidence_link:
         lines.append(f"- 证据索引：{evidence_link}")
     lines.append("")
@@ -87,8 +108,9 @@ def render_markdown(manifest, evidence_link=None):
         lines.append("")
 
     tracks = manifest.subtitle_tracks
-    if manifest.content_type == "video" and tracks:
-        paragraph = _continuous_transcript(tracks[0])
+    primary = manifest.primary_track
+    if manifest.content_type == "video" and primary is not None:
+        paragraph = _continuous_transcript(primary)
         if paragraph:
             lines.append("## 原始字幕")
             lines.append("")
@@ -96,14 +118,11 @@ def render_markdown(manifest, evidence_link=None):
             lines.append("")
     for i, track in enumerate(tracks):
         heading = track.label()
-        if tracks and tracks[0].kind == "asr" and i > 0:
+        if primary is None or (primary.kind == "asr" and i > 0):
             heading = f"原在线{track.label()}（可能不完整）"
         lines.append(f"## {heading}（{track.language}）")
         lines.append("")
-        for cue in track.cues:
-            if not isinstance(cue.text, str) or not cue.text.strip():
-                continue
-            lines.append(f"- [{_ts(cue.start)} → {_ts(cue.end)}] {cue.text}")
+        lines.extend(timeline_lines(track, flatten=(primary is None)))
         lines.append("")
 
     if len(tracks) > 1 and any(t.kind == "asr" for t in tracks):

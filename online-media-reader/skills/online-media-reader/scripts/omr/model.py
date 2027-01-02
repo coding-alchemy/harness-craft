@@ -156,6 +156,14 @@ class ContentManifest:
     cookie_file: Optional[str] = None
     media_sources: MediaSources = field(default_factory=MediaSources)
     title_is_placeholder: bool = False
+    # 仅供当次读取使用。无可用主轨的时间材料不进入复核快照。
+    primary_available: bool = True
+
+    @property
+    def primary_track(self) -> Optional[SubtitleTrack]:
+        if self.primary_available and self.subtitle_tracks:
+            return self.subtitle_tracks[0]
+        return None
 
     @classmethod
     def from_dict(cls, data):
